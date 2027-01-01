@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
@@ -74,8 +75,11 @@ def main():
             def close_on_quit():   # после полного удаления страница просит закрыть окно
                 server.quit_event.wait()
                 win.destroy()
+            # Поток свой и фоновый: тот, что запускает webview.start(func), не фоновый — после закрытия окна
+            # он ждал бы вечно, и процесс оставался бы невидимым, держа порт и мьютекс.
+            threading.Thread(target=close_on_quit, daemon=True).start()
             # private_mode=False — иначе pywebview не сохраняет localStorage (чаты, тема, модель) между запусками.
-            webview.start(close_on_quit, private_mode=False, storage_path=os.path.join(DATA_DIR, "webview"))
+            webview.start(private_mode=False, storage_path=os.path.join(DATA_DIR, "webview"))
         except Exception:
             log("webview failed, fallback to browser app mode:\n" + traceback.format_exc())
             run_fallback(url)
