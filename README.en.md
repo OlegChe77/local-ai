@@ -20,9 +20,14 @@ Your own AI chat on your own PC in one click. The app checks your graphics card,
 
 **[⬇ Download the latest version (zip)](https://github.com/OlegChe77/local-ai/releases/latest/download/LocalAI.zip)** (`LocalAI.zip`, about 50 MB, a single `LocalAI.exe` inside)
 
-Nothing to install, no Python needed. Works on Windows 10 and 11. The current version is **1.3**; the app shows its number next to the name.
+Nothing to install, no Python needed. Works on Windows 10 and 11. The current version is **1.3.1**; the app shows its number next to the name.
 
-## What's new in 1.3
+## What's new in 1.3.1
+
+- **Empty window at startup:** some users got a dark window with nothing in it instead of the app. The app did not notice when the engine behind its window, Microsoft WebView2, could not start. Now it detects this and opens in Edge, Chrome or your default browser, with the same chats and models. If the window is still empty, [here is what to do](#empty-window-at-startup).
+- **Running in the browser:** the app no longer exits when the browser window stays minimized for a long time, and starting it again shows the page that is already open.
+
+Highlights of 1.3:
 
 - **Chat groups:** sort your chats by topic. You can name, rename and collapse a group, and move a chat with the mouse or from the right-click menu. When you delete a group, you choose whether its chats are erased or kept.
 - **Copy and paste:** text in the chat can be selected and copied (Ctrl+C or right-click), and every reply has a "Copy" button. Before, text in the app window could not be selected at all.
@@ -114,6 +119,15 @@ Open “Choose a model” → **Hugging Face**. Models your PC can handle come f
 If a model cannot be installed, the app explains why: it is gated and needs a Hugging Face sign-in, split into parts, not supported by Ollama, or not made for chatting. For a link to such a model, or to one without GGUF files, the app looks for ready-made builds by other authors.
 
 These models are published by third parties and are not reviewed by Local AI. Check the author and the license before installing.
+
+## Empty window at startup
+
+1. Update the app to 1.3.1 or later: if its window fails, it opens in the browser by itself. If the window does not respond, this takes up to a minute.
+2. Still empty? Keep that window open and go to `http://127.0.0.1:28765` in your browser: it is the same app with your chats.
+3. To get the normal window back, install WebView2 Runtime [from Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/) (the Evergreen version) and start the app again.
+4. If that does not help, send the file `%APPDATA%\LocalAI\log.txt` to [Telegram](https://t.me/ZeroCool77). It contains the versions of the app, Windows and WebView2 and the reason for the failure, but none of your conversations.
+
+Do not delete the `%APPDATA%\LocalAI` folder: your chats are in it.
 
 ## The model does not download
 
