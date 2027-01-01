@@ -1,6 +1,7 @@
 const I18N = {
   ru: {
     app: "Local AI",
+    appVer: "версия {v}",
     help: "Помощь проекту",
     helpTip: "Поддержать автора",
     theme: "Тема",
@@ -327,6 +328,7 @@ const I18N = {
   },
   en: {
     app: "Local AI",
+    appVer: "version {v}",
     help: "Support the project",
     helpTip: "Support the author",
     theme: "Theme",

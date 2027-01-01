@@ -69,7 +69,12 @@ function applyLang() {
   $('#contactBtn').title = t('contactTip');
   $('#themeBtn').title = t('theme');
   $('#input').placeholder = t('placeholder');
-  renderAppUpdate(); render();
+  renderVersion(); renderAppUpdate(); render();
+}
+function renderVersion() {
+  const v = S.st?.version;
+  $('#appVer').hidden = !v;
+  $('#appVer').textContent = v ? t('appVer', { v }) : '';
 }
 function applyTheme() { document.documentElement.dataset.theme = S.theme; }
 function show(view) {
@@ -977,6 +982,7 @@ async function boot() {
   setInterval(() => api('/api/ping').catch(() => {}), 4000);
   S.st = await getJSON('/api/state');
   $('#demoBadge').hidden = !S.st.demo;
+  renderVersion();
   await loadChats();
   pollApp();
   const job = await getJSON('/api/job');

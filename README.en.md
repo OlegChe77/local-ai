@@ -10,6 +10,8 @@
 [![Downloads](https://img.shields.io/github/downloads/OlegChe77/local-ai/total?label=downloads&color=2ea44f)](../../releases)
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d6)](#install)
 [![Ollama](https://img.shields.io/badge/engine-Ollama-black)](https://ollama.com)
+[![Hugging Face](https://img.shields.io/badge/models-Hugging%20Face-ffcc4d)](#models-from-hugging-face)
+[![Telegram](https://img.shields.io/badge/Telegram-Contacts-229ed9)](https://t.me/ZeroCool77)
 [![MIT license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
 Your own AI chat on your own PC in one click. The app checks your graphics card, memory and free disk space, **picks a model that fits**, installs [Ollama](https://ollama.com) and downloads the model. After that it is a plain chat: no internet, no subscription, no account, and your conversations never leave the computer.
@@ -18,7 +20,17 @@ Your own AI chat on your own PC in one click. The app checks your graphics card,
 
 **[⬇ Download the latest version (zip)](https://github.com/OlegChe77/local-ai/releases/latest/download/LocalAI.zip)** (`LocalAI.zip`, about 41 MB, a single `LocalAI.exe` inside)
 
-Nothing to install, no Python needed. Works on Windows 10 and 11.
+Nothing to install, no Python needed. Works on Windows 10 and 11. The current version is **1.1**; the app shows its number next to the name.
+
+## What's new in 1.1
+
+- **Models from Hugging Face:** search, a link or the popular list; the variant for your PC is picked automatically.
+- **Self-update:** the app tells you about a new version and installs it at the click of a button.
+- **Chats are stored in files**, with no limit on their number, and are saved while the reply is still being written.
+- **Bad connections and VPNs:** an interrupted download continues on its own, network errors are explained in plain words.
+- **Long chats:** the context length is chosen to fit your memory, and the app warns you if the text does not fit.
+- **Fixed:** closing the window now ends the app completely instead of leaving it in the background. An Ollama it did not start is left alone.
+- Version number on the main screen, a "Contacts" button.
 
 ## Features
 
@@ -64,6 +76,8 @@ Disk space: the Ollama installer and Ollama itself take about 3 GB, plus the mod
 ## Models from Hugging Face
 
 Open “Choose a model” → **Hugging Face**. Models your PC can handle come first; each one shows its author, downloads over the last month and license. Single-file GGUF models are supported: Ollama downloads and runs them (`hf.co/author/model:variant`).
+
+![The Hugging Face tab: popular models rated for your PC](docs/screenshots/en/06-huggingface.png)
 
 If a model cannot be installed, the app explains why: it is gated and needs a Hugging Face sign-in, split into parts, not supported by Ollama, or not made for chatting. For a link to such a model, or to one without GGUF files, the app looks for ready-made builds by other authors.
 
