@@ -2,6 +2,7 @@
 import json
 import mimetypes
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -24,6 +25,7 @@ import updater
 
 DONATE_URL = "https://dalink.to/olegche"
 CONTACT_URL = "https://t.me/ZeroCool77"
+WEBVIEW2_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
 UI_DIR = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ui")
 TOKEN = secrets.token_urlsafe(24)
 
@@ -40,8 +42,25 @@ DEMO_HELPERS = {   # имитация ответов помощников: (ru, 
 _hw_cache = {}
 _updates = {"t": 0.0, "data": None}
 UPDATES_TTL = 3600
-last_ping = {"t": 0.0}
+pages = {}       # метка страницы (?w=) → время последнего /api/ping; простилась — метки нет. «win» — своё окно программы
+requested = {}   # метка → время запроса самой страницы
+fallback = False   # своё окно не открылось, страница — в браузере (window.py)
 quit_event = threading.Event()   # страница просит закрыть программу (после полного удаления)
+
+
+def _mark(query):
+    w = urllib.parse.parse_qs(query).get("w", [""])[0]
+    return w if re.fullmatch(r"win|b\d", w) else ""   # "" — адрес открыли вручную
+
+
+def last_signal():
+    """Когда последний раз отзывалась страница в браузере; None — таких нет или все закрыты."""
+    return max((t for w, t in list(pages.items()) if w != "win"), default=None)
+
+
+def page_alive():
+    t = last_signal()
+    return t is not None and time.monotonic() - t < 10
 
 
 def get_hw(refresh=False):
@@ -77,6 +96,7 @@ def build_state(refresh=False):
                                     None if paths["same_drive"] else paths["engine"]["free_gb"]),
         "demo": engine.DEMO,
         "version": engine.APP_VERSION,
+        "fallback": fallback,
     }
 
 
@@ -158,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/uninstall":
             return self._json(engine.uninstall_info())
         if path == "/api/ping":
-            last_ping["t"] = time.time()
+            pages[_mark(query)] = time.monotonic()
             return self._json({"ok": True})
         rel = "index.html" if path == "/" else path.lstrip("/")
         full = os.path.normpath(os.path.join(UI_DIR, rel))
@@ -166,6 +186,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, b"not found", "text/plain")
         data = open(full, "rb").read()
         if rel == "index.html":
+            requested[_mark(query)] = time.monotonic()
             data = data.replace(b"__TOKEN__", TOKEN.encode())
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
         self._send(200, data, ctype + ("; charset=utf-8" if ctype.startswith("text/") or ctype.endswith("javascript") else ""))
@@ -236,8 +257,11 @@ class Handler(BaseHTTPRequestHandler):
             if not engine.DEMO:
                 quit_event.set()
             return self._json({"ok": not engine.DEMO})
-        if self.path in ("/api/help", "/api/contacts"):
-            webbrowser.open(DONATE_URL if self.path == "/api/help" else CONTACT_URL)
+        if self.path.partition("?")[0] == "/api/bye":   # страницу в браузере закрывают или перезагружают
+            pages.pop(_mark(self.path.partition("?")[2]), None)
+            return self._json({"ok": True})
+        if self.path in ("/api/help", "/api/contacts", "/api/webview2"):
+            webbrowser.open({"/api/help": DONATE_URL, "/api/contacts": CONTACT_URL}.get(self.path, WEBVIEW2_URL))
             return self._json({"ok": True})
         if self.path in ("/api/chats/save", "/api/chats/delete", "/api/chats/groups"):
             try:

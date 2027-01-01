@@ -1,9 +1,6 @@
-"""Точка входа: поднимает локальный сервер и открывает окно (pywebview, запасной вариант — Edge/Chrome в app-режиме)."""
+"""Точка входа: поднимает локальный сервер и открывает окно (window.py: pywebview, запасной вариант — браузер)."""
 import os
-import shutil
-import subprocess
 import sys
-import threading
 import time
 import traceback
 
@@ -13,37 +10,15 @@ DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Loc
 
 
 def log(text):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(os.path.join(DATA_DIR, "log.txt"), "a", encoding="utf-8") as f:
-        f.write(text + "\n")
-
-
-def browser_exe():
-    for p in (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-              r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-              r"C:\Program Files\Google\Chrome\Application\chrome.exe"):
-        if os.path.exists(p):
-            return p
-    return shutil.which("msedge") or shutil.which("chrome")
-
-
-def run_fallback(url):
-    exe = browser_exe()
-    if not exe:
-        import webbrowser
-        webbrowser.open(url)
-    proc = exe and subprocess.Popen([exe, f"--app={url}", "--window-size=1100,760",
-                                     f"--user-data-dir={os.path.join(DATA_DIR, 'browser')}"])
-    import server
-    start = time.time()
-    while True:  # выходим, когда окно закрыто и пинги прекратились, или страница попросила закрыться
-        if server.quit_event.wait(2):
-            if proc:
-                proc.terminate()
-            return
-        t = server.last_ping["t"]
-        if (t and time.time() - t > 15) or (not t and time.time() - start > 60):
-            return
+    """Для разбора жалоб: версии, причина сбоя, запасной путь. Ни чатов, ни токена сессии здесь быть не должно."""
+    path = os.path.join(DATA_DIR, "log.txt")
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        big = os.path.exists(path) and os.path.getsize(path) > 256 << 10
+        with open(path, "w" if big else "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+    except OSError:   # диск полон или файл занят — из-за журнала программа падать не должна
+        pass
 
 
 class Api:
@@ -102,33 +77,29 @@ def main():
         return
     import engine
     import server
+    import window
+    log(f"--- Local AI {engine.APP_VERSION}, Windows {window.windows_version()}")
     srv, url = server.start()
+    view = window.Window(log)
     try:
         try:
-            import webview
             try:
                 enable_edit_menu()
             except Exception:
                 log("context menu off:\n" + traceback.format_exc())
             # text_select: без него pywebview запрещает выделять текст, и Ctrl+C копировать нечего. Что не выделяется
             # (кнопки, панели), решает style.css.
-            win = webview.create_window(single.TITLE, url, width=1120, height=760, min_size=(820, 560),
-                                        background_color="#0b0d14", js_api=Api(), text_select=True)
-
-            def close_on_quit():   # после полного удаления страница просит закрыть окно
-                server.quit_event.wait()
-                win.destroy()
-            # Поток свой и фоновый: тот, что запускает webview.start(func), не фоновый — после закрытия окна
-            # он ждал бы вечно, и процесс оставался бы невидимым, держа порт и мьютекс.
-            threading.Thread(target=close_on_quit, daemon=True).start()
-            # private_mode=False — иначе pywebview не сохраняет localStorage (чаты, тема, модель) между запусками.
-            webview.start(private_mode=False, storage_path=os.path.join(DATA_DIR, "webview"))
+            reason = view.run(url, width=1120, height=760, min_size=(820, 560),
+                              background_color="#0b0d14", js_api=Api(), text_select=True)
         except Exception:
-            log("webview failed, fallback to browser app mode:\n" + traceback.format_exc())
-            run_fallback(url)
+            reason = "error:\n" + traceback.format_exc()
+        if reason:
+            window.Browser(url, log).run(reason)
     finally:
         # Окно закрыто: Ollama (трей и сервер) не оставляем в фоне — она держит видеопамять.
         engine.shutdown()
+        if view.stuck:   # зависший поток окна не дал бы процессу выйти
+            os._exit(0)
 
 
 if __name__ == "__main__":

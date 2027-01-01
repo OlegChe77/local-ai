@@ -81,7 +81,7 @@ function applyLang() {
   $('#contactBtn').title = t('contactTip');
   $('#themeBtn').title = t('theme');
   $('#newGroupBtn').title = t('grpNew'); $('#newGroupBtn').setAttribute('aria-label', t('grpNew'));
-  renderVersion(); renderMode(); renderAppUpdate(); render();
+  renderVersion(); renderMode(); renderAppUpdate(); renderFallback(); render();
 }
 function renderVersion() {
   const v = S.st?.version;
@@ -1565,11 +1565,48 @@ async function applyAppUpdate() {
   if (!r.page) pollApp();
 }
 
+/* ---------- связь с программой ---------- */
+// ?w=win — своё окно программы. Иначе страница открыта в браузере (запасной режим): программа живёт, пока страница
+// отзывается, а та следит, не закрылась ли программа.
+const OWN = new URLSearchParams(location.search).get('w') === 'win';
+async function ping() {
+  try {
+    const r = await api('/api/ping' + location.search);
+    if (!OWN && r.status === 403) return location.reload();   // программу запустили заново, у неё новый токен
+    S.lost = 0;
+  } catch { S.lost = (S.lost || 0) + 1; }
+  if (OWN) return;
+  const box = $('#lost'), on = S.lost > 2 && S.view !== 'install';   // на экране удаления своё сообщение
+  if (box.hidden === on) { box.hidden = !on; box.querySelector('p').textContent = t('lostText'); box.querySelector('h2').textContent = t('lostTitle'); }
+}
+function startPing() {
+  ping();
+  const plain = () => setInterval(ping, 4000);
+  if (OWN) return plain();
+  // В скрытой вкладке таймеры страницы срабатывают раз в минуту, а у фонового потока (Worker) идут как обычно.
+  try {
+    const w = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 4000)'])));
+    w.onmessage = ping;
+    w.onerror = plain;
+  } catch { plain(); }
+  addEventListener('pagehide', () => { fetch('/api/bye' + location.search, { method: 'POST', keepalive: true, headers: { 'X-Token': TOKEN } }).catch(() => {}); });
+}
+// Почему программа в браузере и как вернуть окно. Закрытую плашку больше не показываем.
+function renderFallback() {
+  const bar = $('#winBar');
+  bar.hidden = !S.st?.fallback || store.get('winBarOff', false);
+  if (bar.hidden) return;
+  bar.innerHTML = `<span>${esc(t('winFail'))}</span><button class="btn sm" id="winFix">${t('winFix')}</button><button class="btn sm" id="winOff">${t('winOff')}</button>`;
+  $('#winFix').onclick = () => api('/api/webview2', {});
+  $('#winOff').onclick = () => { store.set('winBarOff', true); renderFallback(); };
+}
+
 /* ---------- запуск ---------- */
 async function boot() {
   applyTheme(); applyLang(); show('scan');
-  setInterval(() => api('/api/ping').catch(() => {}), 4000);
+  startPing();
   S.st = await getJSON('/api/state');
+  renderFallback();
   $('#demoBadge').hidden = !S.st.demo;
   renderVersion();
   await loadChats();

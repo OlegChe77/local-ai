@@ -5,7 +5,7 @@ Set-Location -LiteralPath $PSScriptRoot
 python tools\make_icon.py
 python -m PyInstaller --noconfirm --onefile --windowed --name LocalAI --icon app\icon.ico `
     --add-data "ui;ui" --add-data "VERSION;." --paths app --hidden-import catalog --hidden-import engine --hidden-import hw --hidden-import server `
-    --hidden-import chats --hidden-import updater --hidden-import single --hidden-import hf --hidden-import docs --hidden-import textify --hidden-import truststore `
+    --hidden-import chats --hidden-import updater --hidden-import single --hidden-import window --hidden-import hf --hidden-import docs --hidden-import textify --hidden-import truststore `
     --collect-all pypdfium2 --collect-all pypdfium2_raw --copy-metadata pypdfium2 `
     --exclude-module numpy --exclude-module PIL `
     app\main.py
