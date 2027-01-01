@@ -89,20 +89,24 @@ def rate(model, hw):
     return "no"
 
 
+def disk_ok(size, hw, engine_installed=True, engine_free_gb=None):
+    """Хватит ли места: модель (и Ollama, если её ещё нет) плюс ГБ запаса."""
+    engine_need = 0 if engine_installed else ENGINE_DISK_GB
+    if engine_free_gb is None:
+        return hw["disk_free_gb"] >= size + engine_need + 1
+    return hw["disk_free_gb"] >= size + 1 and engine_free_gb >= engine_need + 1
+
+
 def recommend(hw, engine_installed=True, engine_free_gb=None):
     """hw["disk_free_gb"] — диск папки моделей; engine_free_gb — диск папки Ollama, если он другой."""
     rows = []
     for m in MODELS:
         mode = rate(m, hw)
-        engine_need = 0 if engine_installed else ENGINE_DISK_GB
-        if engine_free_gb is None:
-            disk_ok = hw["disk_free_gb"] >= m["size"] + engine_need + 1
-        else:
-            disk_ok = hw["disk_free_gb"] >= m["size"] + 1 and engine_free_gb >= engine_need + 1
+        room = disk_ok(m["size"], hw, engine_installed, engine_free_gb)
         # fits — подходит этому ПК: целиком в видеопамяти, умеренная модель на CPU/смешанном режиме
         # или MoE (fast_cpu): она быстрая и мимо видеокарты, лишь бы хватило ОЗУ.
         ok = mode == "gpu" or (mode in ("mixed", "cpu") and (m["size"] <= CPU_DENSE_LIMIT or m.get("fast_cpu", False)))
-        rows.append({**m, "mode": mode, "disk_ok": disk_ok, "fits": disk_ok and ok})
+        rows.append({**m, "mode": mode, "disk_ok": room, "fits": room and ok})
 
     def fits(r, modes):
         return r["disk_ok"] and r["mode"] in modes and not r.get("alt")

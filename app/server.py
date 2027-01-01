@@ -18,6 +18,7 @@ import catalog
 import chats
 import docs
 import engine
+import hf
 import hw
 import updater
 
@@ -49,6 +50,13 @@ def get_hw(refresh=False):
     return _hw_cache["hw"]
 
 
+def pc():
+    """Железо, место и наличие Ollama — для оценки моделей с Hugging Face."""
+    paths = engine.paths()
+    return hf.PC(dict(get_hw(), disk_free_gb=paths["models"]["free_gb"]), engine.status()["installed"],
+                 None if paths["same_drive"] else paths["engine"]["free_gb"])
+
+
 def build_state(refresh=False):
     engine.wake()
     eng = engine.status()
@@ -58,7 +66,7 @@ def build_state(refresh=False):
         "hw": info,
         "engine": eng,
         "paths": paths,
-        "installed": engine.models(),
+        "installed": [dict(m, mode=catalog.rate(m, info)) for m in engine.models()],
         "models": catalog.recommend(info, eng["installed"],
                                     None if paths["same_drive"] else paths["engine"]["free_gb"]),
         "demo": engine.DEMO,
@@ -120,6 +128,8 @@ class Handler(BaseHTTPRequestHandler):
             if "force" in query or not _updates["data"] or time.time() - _updates["t"] > UPDATES_TTL:
                 _updates["data"], _updates["t"] = engine.check_updates(), time.time()
             return self._json(_updates["data"])
+        if path == "/api/hf":
+            return self._json(hf.search(urllib.parse.parse_qs(query).get("q", [""])[0], pc()))
         if path == "/api/job":
             return self._json(engine.current_job())
         if path == "/api/chats":
@@ -152,9 +162,16 @@ class Handler(BaseHTTPRequestHandler):
         data = self._body()
         if self.path == "/api/setup":
             model = data.get("model", "")
-            if model not in catalog.BY_ID:
+            if model not in catalog.BY_ID and not hf.NAME.fullmatch(model):
                 return self._json({"error": "unknown_model"}, 400)
             return self._json({"started": engine.start_setup(model)})
+        if self.path == "/api/hf/check":
+            return self._json(hf.check(data.get("id", ""), data.get("file", ""), pc()))
+        if self.path == "/api/hf/page":
+            ref = hf.parse(data.get("id", ""))
+            if ref:
+                webbrowser.open(f"{hf.SITE}/{ref['id']}")
+            return self._json({"ok": bool(ref)})
         if self.path == "/api/update":
             model = data.get("model")
             if model and model not in {m["id"] for m in engine.models()}:

@@ -24,6 +24,7 @@ const S = {
   pathEdit: null, pathErr: '', pathBusy: false,
   app: null, appLater: '',
   docs: null, docsOn: store.get('docsOn', false), docsErr: '', docsEdit: false, docJob: null, docPoll: null, helper: null,
+  tab: 'catalog', hf: { q: '', items: null, kind: '', error: '', busy: false, check: '', fail: {} },
 };
 
 const t = (k, v = {}) => (I18N[S.lang][k] ?? I18N.ru[k] ?? k).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? '');
@@ -32,6 +33,9 @@ const fmtGB = (n) => (n >= 10 ? n.toFixed(0) : n.toFixed(1)).replace('.', S.lang
 const fmtB = (b) => b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(2)} ${t('gb')}` : `${(b / 1024 ** 2).toFixed(0)} ${S.lang === 'ru' ? 'МБ' : 'MB'}`;
 const fmtSpeed = (b) => b > 0 ? ` · ${(b / 1024 ** 2).toFixed(1)} ${S.lang === 'ru' ? 'МБ/с' : 'MB/s'}` : '';
 const modelById = (id) => S.st?.models.find((m) => m.id === id);
+// Модель с Hugging Face: hf.co/<автор>/<модель>:<вариант>. В заголовках — название без адреса и «GGUF».
+const hfRef = (id) => { const m = /^(?:hf\.co|huggingface\.co)\/([^/]+)\/([^:]+):?(.*)$/.exec(id || ''); return m && { author: m[1], title: m[2].replace(/[-_.]?gguf$/i, '') || m[2], quant: m[3], page: `${m[1]}/${m[2]}` }; };
+const titleOf = (id) => modelById(id)?.title || hfRef(id)?.title || id;
 const recommended = () => S.st.models.find((m) => m.recommended);
 const installedIds = () => S.st.installed.map((m) => m.id);
 const fmtNum = (n) => Number(n).toLocaleString(S.lang === 'ru' ? 'ru-RU' : 'en-US');
@@ -70,7 +74,12 @@ function applyLang() {
   $('#helpBtn').title = t('helpTip');
   $('#contactBtn').title = t('contactTip');
   $('#themeBtn').title = t('theme');
-  renderMode(); renderAppUpdate(); render();
+  renderVersion(); renderMode(); renderAppUpdate(); render();
+}
+function renderVersion() {
+  const v = S.st?.version;
+  $('#appVer').hidden = !v;
+  $('#appVer').textContent = v ? t('appVer', { v }) : '';
 }
 function applyTheme() { document.documentElement.dataset.theme = S.theme; }
 function show(view) {
@@ -252,8 +261,7 @@ function watchJob() {
 function renderInstall() {
   const j = S.job;
   if (!j) return;
-  const m = modelById(j.model);
-  const what = j.model ? (m ? m.title : j.model) : 'Ollama';
+  const what = j.model ? titleOf(j.model) : 'Ollama';
   $('#instTitle').textContent = j.state === 'error' ? t('errTitle') : j.state === 'cancelled' ? t('cancelled')
     : j.kind === 'uninstall' ? t('uninstalling') : j.kind === 'move' ? t('movingModels') : j.target ? t('movingEngine')
       : `${t(j.kind === 'update' ? 'updating' : 'installing')}: ${what}`;
@@ -268,7 +276,7 @@ function renderInstall() {
     if (finished) info = t('done');
     else if (active) info = `${t('ph_' + (j.phase || 'start'), { n: j.attempt })}` + (j.total && counted ? ` — ${fmtB(j.done)} / ${fmtB(j.total)}${fmtSpeed(j.speed)}` : '');
     return `<div class="step ${!finished && !active ? 'pending' : ''}">
-      <div class="step-head"><span>${i + 1}. ${t('step_' + s)}${s === 'model' && m ? ` · ${esc(m.title)}` : ''}</span><small>${pct && !busy ? Math.round(pct) + '%' : ''}</small></div>
+      <div class="step-head"><span>${i + 1}. ${t('step_' + s)}${s === 'model' && j.model ? ` · ${esc(titleOf(j.model))}` : ''}</span><small>${pct && !busy ? Math.round(pct) + '%' : ''}</small></div>
       <div class="bar ${busy ? 'busy' : ''}"><i style="width:${busy ? 100 : pct}%"></i></div>
       <small class="muted">${info}</small></div>`;
   }).join('');
@@ -302,7 +310,19 @@ function errHTML(e) {
 
 /* ---------- каталог моделей ---------- */
 function openModels() { $('#modelsModal').hidden = false; renderModels(); }
+const tabsHTML = () => `<div class="tabs" role="tablist">${[['catalog', t('tabCatalog')], ['hf', 'Hugging Face']].map(([k, n]) =>
+  `<button type="button" role="tab" aria-selected="${S.tab === k}" class="${S.tab === k ? 'on' : ''}" data-tab="${k}">${n}</button>`).join('')}</div>`;
+function bindModels(root) {
+  root.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => { S.tab = b.dataset.tab; renderModels(); }; });
+  root.querySelectorAll('[data-use]').forEach((b) => { b.onclick = () => useModel(b.dataset.use); });
+  root.querySelectorAll('[data-del]').forEach((b) => { b.onclick = () => removeModel(b.dataset.del); });
+  root.querySelectorAll('[data-page]').forEach((b) => { b.onclick = () => api('/api/hf/page', { id: b.dataset.page }); });
+}
+// Кнопки установленной модели — одинаковые для каталога и Hugging Face.
+const ownedButtons = (id) => (id === S.model ? `<span class="badge good">${t('inUse')}</span>`
+  : `<button class="btn sm primary" data-use="${esc(id)}">${t('use')}</button><button class="btn sm danger" data-del="${esc(id)}">${t('remove')}</button>`);
 function renderModels() {
+  if (S.tab === 'hf') return renderHF();
   const inChat = installedIds().length > 0;
   const rows = S.st.models;
   const have = new Set(installedIds());
@@ -313,13 +333,12 @@ function renderModels() {
   let html = '';
   if (inChat) {
     html += `<div class="sect">${t('installed')}</div>`;
-    html += rows.filter((m) => have.has(m.id)).map((m) => row(m, m.id === S.model
-      ? `<span class="badge good">${t('inUse')}</span>`
-      : `<button class="btn sm primary" data-use="${m.id}">${t('use')}</button>`
-      + `<button class="btn sm danger" data-del="${m.id}">${t('remove')}</button>`)).join('');
+    html += rows.filter((m) => have.has(m.id)).map((m) => row(m, ownedButtons(m.id))).join('');
     const extra = S.st.installed.filter((i) => !modelById(i.id));
-    html += extra.map((i) => `<div class="mrow"><div class="info"><div class="t">${esc(i.id)}</div>${capChips(i.caps || [], false)}</div>
-      ${i.id === S.model ? `<span class="badge good">${t('inUse')}</span>` : `<button class="btn sm primary" data-use="${esc(i.id)}">${t('use')}</button>`}</div>`).join('');
+    html += extra.map((i) => { const h = hfRef(i.id); return `<div class="mrow ${i.id === S.model ? 'on' : ''}"><div class="info"><div class="t">${esc(titleOf(i.id))}</div>
+      ${h ? `<div class="d">Hugging Face · ${esc(t('hfAuthor', { a: h.author }))} · <button type="button" class="link in" data-page="${esc(h.page)}">${t('hfPage')}</button></div>` : ''}
+      <div class="badges" style="margin-top:6px">${i.mode ? modeBadge(i) : ''}<span class="badge">${fmtGB(i.size)} ${t('gb')}</span>${h?.quant ? `<span class="badge">${esc(h.quant)}</span>` : ''}</div>
+      ${capChips(i.caps || [], false)}</div>${ownedButtons(i.id)}</div>`; }).join('');
     html += `<div class="sect">${t('available')}</div>`;
   }
   // Предлагаем только то, что подходит этому ПК (fits из catalog.recommend); если ничего — хотя бы рекомендованную.
@@ -330,10 +349,84 @@ function renderModels() {
     `<button class="btn sm primary" data-get="${m.id}">${inChat ? t('installModel') : t('use')}</button>`)).join('');
   html += `<p class="muted small note">${t('noGenNote')}</p>`;
   const body = $('#modelsBody');
-  body.innerHTML = html;
+  body.dataset.view = 'catalog';
+  body.innerHTML = tabsHTML() + html;
+  bindModels(body);
   body.querySelectorAll('[data-get]').forEach((b) => { b.onclick = () => pickModel(b.dataset.get, inChat); });
-  body.querySelectorAll('[data-use]').forEach((b) => { b.onclick = () => useModel(b.dataset.use); });
-  body.querySelectorAll('[data-del]').forEach((b) => { b.onclick = () => removeModel(b.dataset.del); });
+}
+
+/* ---------- модели с Hugging Face ---------- */
+// Почему «быстро / медленно / не потянет» — одной фразой.
+const hfWhy = (m) => (!m.disk_ok ? t('vd_disk', { size: fmtGB(m.size) }) : m.mode === 'no' ? t('vd_no', { need: fmtGB(m.need) })
+  : m.mode === 'gpu' ? t('vd_gpu') : m.moe ? t('vd_moe') : m.verdict === 'fast' ? t('vd_small') : t('vd_' + m.mode));
+const hfLicense = (m) => (m.license ? t('hfLicense', { l: m.license }) : t('hfNoLicense'));
+function renderHF() {
+  const body = $('#modelsBody'), view = 'hf:' + S.lang;
+  // Строку поиска не пересоздаём: иначе при каждой перерисовке терялись бы курсор и набранный текст.
+  if (body.dataset.view !== view) {
+    body.dataset.view = view;
+    body.innerHTML = `${tabsHTML()}<p class="muted small note">${t('hfAbout')}</p>
+      <form class="hf-search" id="hfForm"><input class="pinput" id="hfQ" value="${esc(S.hf.q)}" placeholder="${esc(t('hfSearch'))}" aria-label="${esc(t('hfSearch'))}" spellcheck="false" autocomplete="off">
+      <button type="submit" class="btn sm primary">${t('hfFind')}</button><button type="button" class="btn sm" id="hfReset">${t('hfReset')}</button></form>
+      <div id="hfList" class="hf-list" aria-live="polite"></div><p class="muted small note">${t('hfThird')}</p>`;
+    bindModels(body);
+    $('#hfQ').oninput = (e) => { S.hf.q = e.target.value; };
+    $('#hfForm').onsubmit = (e) => { e.preventDefault(); loadHF(S.hf.q.trim()); };
+    $('#hfReset').onclick = () => { S.hf.q = ''; $('#hfQ').value = ''; loadHF(''); };
+  }
+  if (!S.hf.items && !S.hf.busy && !S.hf.error) return loadHF(S.hf.q.trim());
+  renderHFList();
+}
+let hfSeq = 0;
+async function loadHF(q) {
+  const seq = ++hfSeq;
+  Object.assign(S.hf, { busy: true, error: '', items: null, asked: q, fail: {} });
+  renderHFList();
+  let r;
+  try { r = await getJSON('/api/hf?q=' + encodeURIComponent(q)); } catch (e) { r = { items: [], error: String(e.message) }; }
+  if (seq !== hfSeq) return;   // уже ищут другое
+  Object.assign(S.hf, { busy: false, error: r.error || '', items: r.items, kind: r.kind });
+  if (!$('#modelsModal').hidden && S.tab === 'hf') renderHF();
+}
+function hfRow(m) {
+  const own = S.st.installed.find((i) => i.id.toLowerCase() === m.name.toLowerCase());
+  const bad = m.problem || S.hf.fail[m.id];
+  const cls = { fast: 'good', slow: 'warn', no: 'bad' }[m.verdict];
+  const meta = [t('hfAuthor', { a: m.author }), t('hfDownloads', { n: fmtNum(m.downloads) }), hfLicense(m)].map(esc).join(' · ');
+  const btn = own ? ownedButtons(own.id) : bad || m.verdict === 'no' ? ''
+    : `<button class="btn sm primary" data-hf="${esc(m.id)}" ${S.hf.check ? 'disabled' : ''}>${S.hf.check === m.id ? t('hfCheck') : t('installModel')}</button>`;
+  return `<div class="mrow ${own && own.id === S.model ? 'on' : ''} ${!own && (bad || m.verdict === 'no') ? 'dim' : ''}"><div class="info"><div class="t">${esc(m.title)}</div>
+    <div class="d">${meta} · <button type="button" class="link in" data-page="${esc(m.id)}">${t('hfPage')}</button></div>
+    ${bad ? errHTML(bad) : `<div class="badges" style="margin-top:6px"><span class="badge ${cls}">${t('v_' + m.verdict)}</span><span class="badge">${fmtGB(m.size)} ${t('gb')}</span>${m.quant ? `<span class="badge" title="${esc(t('hfQuant'))}">${esc(m.quant)}</span>` : ''}<span class="why">${esc(hfWhy(m))}</span></div>
+    ${capChips(own ? own.caps : m.caps, false)}`}</div>${btn}</div>`;
+}
+function renderHFList() {
+  const box = $('#hfList'), h = S.hf;
+  if (!box) return;
+  const head = { popular: 'hfPopular', search: 'hfFound', link: 'hfLink', variants: 'hfVariants' }[h.kind];
+  box.innerHTML = h.busy ? `<div class="hf-wait"><div class="spinner"></div><p class="muted small">${t('hfLoading')}</p></div>`
+    : h.error ? `${errHTML(h.error)}<div class="row"><button class="btn sm" id="hfRetry">${t('retry')}</button></div>`
+      : h.items?.length ? `<div class="sect">${t(head)}</div>${h.items.map(hfRow).join('')}` : `<p class="muted small">${t('hfEmpty')}</p>`;
+  bindModels(box);
+  if ($('#hfRetry')) $('#hfRetry').onclick = () => loadHF(h.asked);
+  box.querySelectorAll('[data-hf]').forEach((b) => { b.onclick = () => installHF(h.items.find((m) => m.id === b.dataset.hf)); });
+}
+// Перед вопросом «скачать?» сервер сверяет с Hugging Face, что именно скачает Ollama, и точный размер.
+async function installHF(m) {
+  if (S.hf.check) return;
+  S.hf.check = m.id; renderHFList();
+  let r;
+  try { r = await (await api('/api/hf/check', { id: m.id, file: m.file })).json(); } catch (e) { r = { error: 'net_lost:' + e.message }; }
+  S.hf.check = '';
+  if (r.error) { S.hf.fail[m.id] = r.error; return renderHFList(); }
+  Object.assign(m, r); renderHFList();
+  if (m.verdict === 'no' || $('#modelsModal').hidden) return;
+  const text = t('cHfText', { sel: `${m.title}${m.quant ? ` (${m.quant})` : ''}`, size: fmtGB(m.size), why: `${t('v_' + m.verdict)}: ${hfWhy(m)}` });
+  const extra = `<p class="small">${S.st.engine.installed ? '' : `${esc(t('cHfEngine'))}<br>`}${esc(t('cHfWarn', { a: m.author, l: hfLicense(m) }))}</p>`;
+  if (!(await confirmDlg(t('cHfTitle'), text, { extra, yes: t('installModel'), no: t('cancel') }))) return;
+  $('#modelsModal').hidden = true;
+  if (S.streaming) S.streaming.abort();
+  startInstall(m.name);
 }
 
 // Спрашиваем подтверждение везде, где меняется выбор модели.
@@ -350,13 +443,11 @@ async function pickModel(id, inChat) {
   S.sel = id; $('#modelsModal').hidden = true; renderWelcome();
 }
 async function useModel(id) {
-  const m = modelById(id);
-  if (!(await confirmDlg(t('cSwitchTitle'), t('cSwitchText', { sel: m ? m.title : id })))) return;
+  if (!(await confirmDlg(t('cSwitchTitle'), t('cSwitchText', { sel: titleOf(id) })))) return;
   S.model = id; store.set('model', id); $('#modelsModal').hidden = true; render();
 }
 async function removeModel(id) {
-  const m = modelById(id);
-  if (!(await confirmDlg(t('cRemoveTitle'), t('cRemoveText', { sel: m ? m.title : id })))) return;
+  if (!(await confirmDlg(t('cRemoveTitle'), t('cRemoveText', { sel: titleOf(id) })))) return;
   await api('/api/delete', { model: id });
   S.st = await getJSON('/api/state');
   renderModels();
@@ -378,16 +469,15 @@ async function checkUpdates(force) {
   S.updBusy = false; render();
 }
 function renderChip() {
-  const m = modelById(S.model);
-  $('#modelChipName').textContent = m ? m.title : S.model;
+  $('#modelChipName').textContent = titleOf(S.model);
   $('#modelChipCaps').innerHTML = capsOf(S.model).filter((k) => k !== 'text').map((k) => `<span title="${esc(t('cap_' + k))}">${icon(k, 13)}</span>`).join('');
   $('#modelChipUpd').hidden = !(S.upd && (S.upd.engine?.available || S.upd.models?.[S.model]?.available));
   $('#modelChip').title = t('about');
 }
 function renderAbout() {
-  const body = $('#aboutBody'), i = S.info, m = modelById(S.model);
+  const body = $('#aboutBody'), i = S.info;
   if (!i) { body.innerHTML = `<p class="muted">${t('loading')}</p>`; return; }
-  const title = m ? m.title : S.model;
+  const title = titleOf(S.model);
   const caps = i.caps || capsOf(S.model);
   const w = i.where;
   const where = w ? `${t('where_' + w.mode)}${w.mode !== 'cpu' ? ` · ${t('whereVram', { pct: w.vram_pct })}` : ''}` : t('whereIdle');
@@ -428,8 +518,7 @@ async function updateEngine() {
   startUpdate(null);
 }
 async function updateModel(id) {
-  const m = modelById(id);
-  if (!(await confirmDlg(t('cUpdModelTitle'), t('cUpdModelText', { sel: m ? m.title : id })))) return;
+  if (!(await confirmDlg(t('cUpdModelTitle'), t('cUpdModelText', { sel: titleOf(id) })))) return;
   startUpdate(id);
 }
 async function startUpdate(model) {
@@ -501,13 +590,13 @@ async function loadStats() {
   if (S.model === id && S.view === 'chat') renderSideStats();
 }
 function renderSideStats() {
-  const m = modelById(S.model), i = S.stat?.id === S.model ? S.stat : null, w = i?.where;
+  const i = S.stat?.id === S.model ? S.stat : null, w = i?.where;
   const where = !i ? '…' : w ? t('wshort_' + w.mode) : t('notLoaded');
   // Загруженная модель — фактический контекст из /api/ps, иначе максимальный.
   const ctx = w?.ctx ? fmtNum(w.ctx) : i?.ctx_max ? fmtNum(i.ctx_max) : '—';
   const sp = S.speed[S.model];
   $('#sideStats').title = t('about');
-  $('#sideStats').innerHTML = `<div class="ttl" title="${esc(S.model)}">${esc(m ? m.title : S.model)}</div>
+  $('#sideStats').innerHTML = `<div class="ttl" title="${esc(S.model)}">${esc(titleOf(S.model))}</div>
     <span>${t('diskSize')}</span><b>${i?.size ? fmtGB(i.size) + ' ' + t('gb') : '—'}</b>
     <span>${t('where')}</span><b>${where}</b>${w && w.mode !== 'cpu' ? `<small>${t('vramPct', { pct: w.vram_pct })}</small>` : ''}
     <span>${t('ctxLen')}</span><b title="${i?.ctx_max ? esc(t('ctxVal', { max: fmtNum(i.ctx_max) })) : ''}">${ctx}</b>
@@ -1059,6 +1148,7 @@ async function boot() {
   setInterval(() => api('/api/ping').catch(() => {}), 4000);
   S.st = await getJSON('/api/state');
   $('#demoBadge').hidden = !S.st.demo;
+  renderVersion();
   await loadChats();
   pollApp(); loadDocs();
   const job = await getJSON('/api/job');
