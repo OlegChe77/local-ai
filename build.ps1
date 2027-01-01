@@ -5,7 +5,7 @@ Set-Location -LiteralPath $PSScriptRoot
 python tools\make_icon.py
 python -m PyInstaller --noconfirm --onefile --windowed --name LocalAI --icon app\icon.ico `
     --add-data "ui;ui" --add-data "VERSION;." --paths app --hidden-import catalog --hidden-import engine --hidden-import hw --hidden-import server `
-    --hidden-import chats --hidden-import updater --hidden-import single `
+    --hidden-import chats --hidden-import updater --hidden-import single --hidden-import hf `
     app\main.py
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
 # The release asset: the self-update downloads exactly this name (see app\updater.py)

@@ -14,10 +14,13 @@ import time
 import urllib.error
 import urllib.request
 
-BASE = "http://127.0.0.1:11434"
+PORT = int(os.environ.get("LOCALAI_OLLAMA_PORT") or 11434)   # другой порт — только для проверок рядом с чужой Ollama
+BASE = f"http://127.0.0.1:{PORT}"
 SETUP_URL = "https://ollama.com/download/OllamaSetup.exe"
 RELEASES_URL = "https://api.github.com/repos/ollama/ollama/releases/latest"
 REGISTRY = "https://registry.ollama.ai"
+HF_REGISTRY = "https://huggingface.co"
+HF_HOSTS = ("hf.co", "huggingface.co")
 MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 NO_WINDOW = 0x08000000
 DETACHED = 0x00000008
@@ -377,14 +380,18 @@ def note_use(model):
         _used.add(model)
 
 
+def _unload(model):
+    try:
+        local_open(urllib.request.Request(BASE + "/api/generate", headers={"Content-Type": "application/json"},
+                                          data=json.dumps({"model": model, "keep_alive": 0}).encode()), timeout=10).read()
+    except Exception:
+        pass
+
+
 def _unload_used():
     """Чужую Ollama не гасим, но свои модели из видеопамяти убираем."""
     for m in _used:
-        try:
-            local_open(urllib.request.Request(BASE + "/api/generate", headers={"Content-Type": "application/json"},
-                                              data=json.dumps({"model": m, "keep_alive": 0}).encode()), timeout=10).read()
-        except Exception:
-            pass
+        _unload(m)
 
 
 def shutdown(wait=900):
@@ -409,7 +416,7 @@ def shutdown(wait=900):
 def _port_open():
     # На Windows отказ в соединении приходит только через ~2 с повторов SYN — быстрый пробный connect.
     try:
-        socket.create_connection(("127.0.0.1", 11434), timeout=0.3).close()
+        socket.create_connection(("127.0.0.1", PORT), timeout=0.3).close()
         return True
     except OSError:
         return False
@@ -494,6 +501,8 @@ def system_proxy():
 
 def _serve_env(proxy):
     env = dict(os.environ)
+    if PORT != 11434:
+        env["OLLAMA_HOST"] = f"127.0.0.1:{PORT}"
     if proxy:
         # Только HTTPS_PROXY: HTTP_PROXY мешает клиентам Ollama обращаться к ней по http.
         env["HTTPS_PROXY"] = proxy
@@ -519,7 +528,7 @@ def _tags():
 def models():
     import catalog
     if DEMO:
-        return [dict(m, caps=catalog.BY_ID.get(m["id"], {}).get("caps", ["text"])) for m in _demo["models"]]
+        return [dict(m, caps=_demo_caps(m["id"])) for m in _demo["models"]]
     out = []
     for m in _tags():
         # Старые версии Ollama не отдают capabilities в /api/tags — тогда берём из /api/show.
@@ -527,6 +536,13 @@ def models():
         out.append({"id": m["name"], "size": round(m.get("size", 0) / 1024 ** 3, 2),
                     "digest": m.get("digest", ""), "caps": catalog.caps_from_ollama(m["name"], oc)})
     return out
+
+
+def _demo_caps(name):
+    import catalog
+    import hf
+    known = hf.demo_model(name)
+    return known[5] if known else catalog.BY_ID.get(name, {}).get("caps", ["text"])
 
 
 def show(name, digest=""):
@@ -577,8 +593,9 @@ def model_info(name):
         m = next((m for m in _demo["models"] if m["id"] == name), None)
         if not m:
             return None
-        return {"id": name, "size": m["size"], "params": "8.2B", "quant": "Q4_K_M", "family": name.split(":")[0],
-                "ctx_max": 40960, "caps": catalog.BY_ID.get(name, {}).get("caps", ["text"]),
+        return {"id": name, "size": m["size"], "params": "8.2B",
+                "quant": name.partition(":")[2] if name.startswith("hf.co/") else "Q4_K_M", "family": name.split(":")[0],
+                "ctx_max": 40960, "caps": _demo_caps(name),
                 "where": {"mode": "gpu", "vram_pct": 100, "ctx": 4096}, "version": version()}
     tag = next((m for m in _tags() if m["name"] == name), None)
     if not tag:
@@ -689,10 +706,12 @@ def latest_version():
 
 
 def _manifest_url(name):
-    """qwen3:8b → .../v2/library/qwen3/manifests/8b. Модели с других хостов (hf.co и т. п.) не проверяем."""
+    """qwen3:8b → .../v2/library/qwen3/manifests/8b; у Hugging Face такой же реестр. Другие хосты не проверяем."""
     repo, _, tag = name.partition(":")
     parts = repo.split("/")
     if len(parts) > 1 and "." in parts[0]:
+        if parts[0] in HF_HOSTS:
+            return f"{HF_REGISTRY}/v2/{'/'.join(parts[1:])}/manifests/{tag or 'latest'}"
         if parts[0] != "registry.ollama.ai":
             return None
         parts = parts[1:]
@@ -735,6 +754,13 @@ def delete_model(name):
     if DEMO:
         _demo["models"] = [m for m in _demo["models"] if m["id"] != name]
         return True
+    # Файл загруженной модели занят: Ollama уберёт её из списка, а гигабайты оставит («Access is denied»).
+    if loaded(name):
+        _unload(name)
+        end = time.time() + 10
+        while loaded(name) and time.time() < end:
+            time.sleep(0.2)
+        time.sleep(1.5)   # раннер отпускает файл чуть позже, чем модель пропадает из /api/ps
     req = urllib.request.Request(BASE + "/api/delete", method="DELETE",
                                  data=json.dumps({"name": name}).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -840,6 +866,13 @@ def net_error(text):
     low = text.lower()
     if "non-public" in low or "is not a public address" in low or re.search(r"\b198\.1[89]\.\d+\.\d+", low):
         return "fakeip"
+    # Закрытая модель Hugging Face: страницу входа Ollama принимает за чужой сервер («realm host … does not match»).
+    if "is restricted" in low or "realm host" in low:
+        return "hf_gated"
+    if "sharded gguf" in low:
+        return "hf_sharded"
+    if "valid quantization scheme" in low or "tag is not available" in low:
+        return "hf_variant"
     if "no space left" in low or "not enough space" in low or "errno 28" in low or "disk is full" in low:
         return "disk_full"
     if "requires a newer version of ollama" in low:
@@ -854,7 +887,7 @@ def net_error(text):
         return "net_cert"
     if any(k in low for k in ("timed out", "timeout", "deadline exceeded", "connection", "forcibly closed", "eof",
                               "max retries", "reset by peer", "unreachable", "tls", "ssl", "wsarecv", "connectex",
-                              "incompleteread", "too many requests", "stalled", "winerror 100", "proxyconnect")) \
+                              "incompleteread", "too many requests", "stalled", "no location header", "winerror 100", "proxyconnect")) \
             or re.search(r"\b(429|5\d\d)\b", low):
         return "net_lost"
     return ""
@@ -1122,10 +1155,53 @@ def _download(job, part):
         raise ConnectionError("connection closed before the end of the file")
 
 
+_archs = {}   # путь к libllama.dll → (время изменения, содержимое)
+
+
+def knows_arch(arch):
+    """Запустит ли установленная Ollama модель такой архитектуры? Имена архитектур лежат в её libllama.dll строками.
+    None — проверить не по чему (Ollama нет или она устроена иначе)."""
+    if DEMO or not find_exe():
+        return None
+    path = os.path.join(engine_dir(), "lib", "ollama", "libllama.dll")
+    try:
+        stamp = os.path.getmtime(path)
+        if _archs.get(path, (0,))[0] != stamp:
+            with open(path, "rb") as f:
+                _archs[path] = (stamp, f.read())
+    except OSError:
+        return None
+    data = _archs[path][1]
+    if b"\0llama\0" not in data:
+        return None
+    return b"\0" + arch.encode() + b"\0" in data
+
+
+def _preload_small(name):
+    """Шаблон и параметры, лежащие в репозитории Hugging Face обычными файлами, сайт отдаёт без перенаправления, и Ollama
+    (0.40.16) обрывает на них установку: «no Location header in response». Передаём ей эти килобайты сами — через
+    /api/blobs, он сверяет SHA-256. Не вышло — не страшно: Ollama попробует сама."""
+    repo = name.partition("/")[2].partition(":")[0]
+    try:
+        man = json.load(urllib.request.urlopen(urllib.request.Request(
+            _manifest_url(name), headers=dict(UA, Accept=MANIFEST)), timeout=15))
+        for layer in man["layers"] + [man["config"]]:
+            if layer["size"] > 1 << 20:
+                continue
+            url = f"{HF_REGISTRY}/v2/{repo}/blobs/{layer['digest']}"
+            body = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15).read()
+            local_open(urllib.request.Request(f"{BASE}/api/blobs/{layer['digest']}", data=body, method="POST"), timeout=15).read()
+    except Exception:
+        pass
+
+
 def _pull(job):
     job.phase = "download"
     if DEMO:
-        size = next((m for m in __import__("catalog").MODELS if m["id"] == job.model), {"size": 2})["size"]
+        import catalog
+        import hf
+        known = hf.demo_model(job.model)
+        size = known[3] if known else catalog.BY_ID.get(job.model, {"size": 2})["size"]
         total = int(size * 1024 ** 3)
         for i in range(1, 51):
             _check(job)
@@ -1140,6 +1216,9 @@ def _pull(job):
     _sync_proxy()
     if not ensure_running(own=True):   # и после сбоя: движок мог упасть или перезапускается с новым прокси
         raise RuntimeError("engine_not_running")
+    if job.model.split("/")[0] in HF_HOSTS:
+        _preload_small(job.model)
+        _check(job)
     req = urllib.request.Request(BASE + "/api/pull", headers={"Content-Type": "application/json"},
                                  data=json.dumps({"name": job.model, "stream": True}).encode())
     # Пока Ollama считает sha256 большого слоя, строк нет минутами (особенно на HDD).
@@ -1183,6 +1262,8 @@ def http_error_text(e):
 def chat_error(text):
     """Известные ошибки ответа → «код:подробности», остальные — как есть."""
     low = text.lower()
+    if "unknown model architecture" in low or "unsupported model architecture" in low:
+        return "chat_arch:" + text
     if "requires more system memory" in low or "out of memory" in low or "failed to allocate" in low \
             or "unable to allocate" in low:
         return "chat_memory:" + text

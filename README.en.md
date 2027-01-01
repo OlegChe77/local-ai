@@ -24,6 +24,7 @@ Nothing to install, no Python needed. Works on Windows 10 and 11.
 
 - **Picks a model for your hardware.** Detects the graphics card (NVIDIA, AMD), VRAM, RAM and free space. Recommends the strongest catalog model that fits entirely in VRAM; with no discrete GPU, a light model for the CPU. The picker lists only models that suit your PC.
 - **A catalog of 34 models:** Qwen3, Gemma 3 and 3n, Llama 3.1 and 3.2, Mistral, Phi-4, DeepSeek-R1, Qwen2.5-Coder, Qwen2.5-VL, LLaVA, gpt-oss. Each shows its size, run mode (GPU, mixed, CPU) and capability badges: text, code, reasoning, images, tools. What a model cannot do is clear at a glance.
+- **Models from Hugging Face.** A tab in the “Models” window: popular models, search by name, or a huggingface.co link. The app picks the variant (quantization) for your VRAM, RAM and disk and says plainly whether it will be “fast”, “slow” or “too heavy”. One button installs it, and the chat opens right away.
 - **Sets everything up by itself.** Downloads the Ollama installer with resume, verifies its digital signature, installs silently (no administrator rights), downloads the model with a progress bar. You can choose the folders for Ollama and for models, and move models with one button.
 - **Chat.** Streaming replies, Markdown and code blocks, several chats, a "Think" mode (shows the reasoning), attaching text files and images (for models that understand them), reply speed in tokens per second.
 - **"About the model" panel:** capabilities, size, context length, where the model runs (GPU or CPU), Ollama version.
@@ -55,10 +56,18 @@ Disk space: the Ollama installer and Ollama itself take about 3 GB, plus the mod
 ## What goes where
 
 - The chat talks to Ollama on the same computer (`127.0.0.1`); nothing is sent out.
-- The network is used only to download Ollama from ollama.com, models from registry.ollama.ai, and to check for updates (GitHub and the Ollama registry).
+- The network is used only to download Ollama from ollama.com and models from registry.ollama.ai and huggingface.co, to search on the Hugging Face tab, and to check for and download updates (GitHub, the Ollama registry, Hugging Face).
 - If a system proxy is turned on in Windows, model downloads go through it.
 - Settings and chats live in `%APPDATA%\LocalAI`; no accounts, no telemetry.
 - On exit the app stops Ollama if it started it. An Ollama that was already running keeps running.
+
+## Models from Hugging Face
+
+Open “Choose a model” → **Hugging Face**. Models your PC can handle come first; each one shows its author, downloads over the last month and license. Single-file GGUF models are supported: Ollama downloads and runs them (`hf.co/author/model:variant`).
+
+If a model cannot be installed, the app explains why: it is gated and needs a Hugging Face sign-in, split into parts, not supported by Ollama, or not made for chatting. For a link to such a model, or to one without GGUF files, the app looks for ready-made builds by other authors.
+
+These models are published by third parties and are not reviewed by Local AI. Check the author and the license before installing.
 
 ## The model does not download
 
