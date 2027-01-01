@@ -55,7 +55,7 @@ class HFError(Exception):
 # ---------- сеть ----------
 def _open(url, headers=None, timeout=20):
     try:
-        return urllib.request.urlopen(urllib.request.Request(url, headers=dict(engine.UA, **(headers or {}))), timeout=timeout)
+        return engine._urlopen(urllib.request.Request(url, headers=dict(engine.UA, **(headers or {}))), timeout)
     except urllib.error.HTTPError as e:
         text = engine.http_error_text(e)
         code = engine.net_error(text)

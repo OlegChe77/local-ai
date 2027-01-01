@@ -69,7 +69,7 @@ def check():
         return
     try:
         req = urllib.request.Request(API_URL, headers=dict(engine.UA, Accept="application/vnd.github+json"))
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with engine._urlopen(req, 15) as r:
             rel = json.loads(r.read(2_000_000).decode("utf-8"))
         tag = str(rel.get("tag_name") or "")
         if not _ver(tag):
@@ -148,7 +148,7 @@ def _apply(on_ready):
 def _fetch(tag, digest):
     """Скачать архив, проверить и распаковать из него только LocalAI.exe."""
     buf, h = io.BytesIO(), hashlib.sha256()
-    with urllib.request.urlopen(urllib.request.Request(ZIP_URL.format(tag=tag), headers=engine.UA), timeout=60) as r:
+    with engine._urlopen(urllib.request.Request(ZIP_URL.format(tag=tag), headers=engine.UA), 60) as r:
         total = int(r.headers.get("Content-Length") or 0)
         while chunk := r.read(256 << 10):
             buf.write(chunk)

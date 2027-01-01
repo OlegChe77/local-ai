@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,38 @@ _local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def local_open(req, timeout):
     return _local.open(req, timeout=timeout)
+
+
+def _is_cert_error(e):
+    reason = getattr(e, "reason", e)
+    return isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(e)
+
+
+def _urlopen(req, timeout):
+    """urlopen для внешних https-адресов. «unable to get local issuer certificate» бывает, когда Python не видит
+    корневой сертификат Windows (его подгружают лениво) или трафик перехватывает антивирус/прокси со своим корнем
+    в хранилище Windows. При такой ошибке повторяем с проверкой средствами самой Windows (truststore);
+    проверку сертификата не отключаем."""
+    # Повтор — с новым Request: первый после системного прокси уже переписан под него.
+    again = urllib.request.Request(req.full_url, req.data, dict(req.headers), method=req.get_method())
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if isinstance(e, urllib.error.HTTPError) or not _is_cert_error(e):
+            raise
+        first = e
+    try:
+        import truststore
+        ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except ImportError:
+        raise first
+    try:
+        return urllib.request.urlopen(again, timeout=timeout, context=ctx)
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if isinstance(e, urllib.error.HTTPError) or not _is_cert_error(e):
+            raise
+        # Отказ Windows приходит на языке системы, net_error() его не узнает — отдаём ошибку OpenSSL.
+        raise first from e
 
 
 # ---------- настройки и папки ----------
@@ -737,7 +770,7 @@ def _ver(v):
 def latest_version():
     if DEMO:
         return _demo["latest"]
-    data = json.load(urllib.request.urlopen(urllib.request.Request(RELEASES_URL, headers=UA), timeout=10))
+    data = json.load(_urlopen(urllib.request.Request(RELEASES_URL, headers=UA), 10))
     return data.get("tag_name", "").lstrip("v")
 
 
@@ -761,7 +794,7 @@ def registry_digest(name):
     url = _manifest_url(name)
     if not url:
         return None
-    body = urllib.request.urlopen(urllib.request.Request(url, headers=dict(UA, Accept=MANIFEST)), timeout=10).read()
+    body = _urlopen(urllib.request.Request(url, headers=dict(UA, Accept=MANIFEST)), 10).read()
     return hashlib.sha256(body).hexdigest()
 
 
@@ -1175,7 +1208,7 @@ def _download(job, part):
     done = os.path.getsize(part) if os.path.exists(part) else 0
     headers = dict(UA, **({"Range": f"bytes={done}-"} if done else {}))
     try:
-        resp = urllib.request.urlopen(urllib.request.Request(SETUP_URL, headers=headers), timeout=30)
+        resp = _urlopen(urllib.request.Request(SETUP_URL, headers=headers), 30)
     except urllib.error.HTTPError as e:
         if e.code == 416 and done:  # .part уже целый; если нет — его отбракует проверка подписи
             return
@@ -1226,13 +1259,13 @@ def _preload_small(name):
     /api/blobs, он сверяет SHA-256. Не вышло — не страшно: Ollama попробует сама."""
     repo = name.partition("/")[2].partition(":")[0]
     try:
-        man = json.load(urllib.request.urlopen(urllib.request.Request(
-            _manifest_url(name), headers=dict(UA, Accept=MANIFEST)), timeout=15))
+        man = json.load(_urlopen(urllib.request.Request(
+            _manifest_url(name), headers=dict(UA, Accept=MANIFEST)), 15))
         for layer in man["layers"] + [man["config"]]:
             if layer["size"] > 1 << 20:
                 continue
             url = f"{HF_REGISTRY}/v2/{repo}/blobs/{layer['digest']}"
-            body = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15).read()
+            body = _urlopen(urllib.request.Request(url, headers=UA), 15).read()
             local_open(urllib.request.Request(f"{BASE}/api/blobs/{layer['digest']}", data=body, method="POST"), timeout=15).read()
     except Exception:
         pass

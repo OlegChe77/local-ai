@@ -2,3 +2,4 @@ pywebview
 pyinstaller
 pillow
 pypdfium2
+truststore
