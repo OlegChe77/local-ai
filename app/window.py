@@ -253,7 +253,9 @@ class Browser:
             try:
                 self.proc = _spawn([exe, f"--app={self.url}?w=b{n}", "--window-size=1120,760", f"--user-data-dir={profile}",
                                     "--no-first-run", "--no-default-browser-check", "--disable-background-mode",
-                                    "--disable-background-timer-throttling", "--disable-renderer-backgrounding"])
+                                    "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                                    # иначе после закрытия окна Edge оставляет в фоне свой «ускоренный запуск»
+                                    "--disable-features=msEdgeStartupBoost"])
             except OSError as e:
                 self.log(f"fallback: {self.exe} did not start: {e}")
                 continue
