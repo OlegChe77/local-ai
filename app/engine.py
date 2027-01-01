@@ -102,7 +102,7 @@ class Address:
         u = urllib.parse.urlsplit(url)
         self.url, self.host, self.port, self.path = url, u.hostname, u.port, u.path
         self.remote_ok = remote_ok   # пользователь согласился, что адрес не на этом компьютере
-        self._here, self._down = None, 0.0
+        self._here, self._seen, self._down = None, 0.0, 0.0
         # Сертификат https проверяет сама Windows: у Ollama в домашней сети он часто выдан своим центром из её хранилища.
         self.tls = _windows_tls() if u.scheme == "https" else None
         # Всегда напрямую: системный прокси Windows часто включён без исключения для 127.0.0.1, и urllib послал бы
@@ -111,8 +111,9 @@ class Address:
             urllib.request.ProxyHandler({}), *([urllib.request.HTTPSHandler(context=self.tls)] if self.tls else []))
 
     def local(self):
-        """Адрес на этом компьютере? Проверяем по факту: к чужому адресу сокет не привязать."""
-        if self._here is None:
+        """Адрес на этом компьютере? Проверяем по факту: к чужому адресу сокет не привязать.
+        Без согласия на чужой компьютер — каждые несколько секунд: сеть могла смениться, пока программа открыта."""
+        if self._here is None or (not self.remote_ok and time.time() - self._seen > 3):
             try:
                 infos = socket.getaddrinfo(self.host, 0, type=socket.SOCK_STREAM)
                 for family, _, _, _, where in infos:
@@ -121,6 +122,7 @@ class Address:
                 self._here = bool(infos)
             except (OSError, UnicodeError):
                 self._here = False
+            self._seen = time.time()
         return self._here
 
     def allowed(self):
@@ -143,6 +145,8 @@ class Address:
             return False
 
     def open(self, req, timeout):
+        if not self.allowed():
+            raise ConnectionError("addr_moved")
         return self._opener.open(req, timeout=timeout)
 
     def connection(self, timeout):
