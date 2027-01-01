@@ -20,13 +20,14 @@ Your own AI chat on your own PC in one click. The app checks your graphics card,
 
 **[⬇ Download the latest version (zip)](https://github.com/OlegChe77/local-ai/releases/latest/download/LocalAI.zip)** (`LocalAI.zip`, about 50 MB, a single `LocalAI.exe` inside)
 
-Nothing to install, no Python needed. Works on Windows 10 and 11. The current version is **1.2**; the app shows its number next to the name.
+Nothing to install, no Python needed. Works on Windows 10 and 11. The current version is **1.3**; the app shows its number next to the name.
 
-## What's new in 1.2
+## What's new in 1.3
 
-- **Questions about your documents:** choose a folder with PDF, DOCX, TXT or MD files and the model answers from them, showing its sources under the reply: the file and the PDF page. Everything runs on your PC.
-- **One-click helpers:** translate, fix a text, summarize, write a letter, explain code.
-- **Certificate error fixed:** on some PCs, for example with an antivirus that inspects HTTPS, downloads and update checks did not work. On such an error the certificate is now also checked by Windows itself; the check is never turned off.
+- **Chat groups:** sort your chats by topic. You can name, rename and collapse a group, and move a chat with the mouse or from the right-click menu. When you delete a group, you choose whether its chats are erased or kept.
+- **Copy and paste:** text in the chat can be selected and copied (Ctrl+C or right-click), and every reply has a "Copy" button. Before, text in the app window could not be selected at all.
+- **Your own Ollama address:** if your Ollama already runs behind a proxy, on another port or on another computer, enter its address in the "Your computer" window.
+- **Context length for each model:** "Auto", "From Modelfile" or your own number. The app warns you if the model with that context will not fit in video memory.
 
 For earlier versions, see the [releases page](../../releases).
 
@@ -37,12 +38,15 @@ For earlier versions, see the [releases page](../../releases).
 - **Models from Hugging Face.** A tab in the “Models” window: popular models, search by name, or a huggingface.co link. The app picks the variant (quantization) for your VRAM, RAM and disk and says plainly whether it will be “fast”, “slow” or “too heavy”. One button installs it, and the chat opens right away.
 - **Sets everything up by itself.** Downloads the Ollama installer with resume, verifies its digital signature, installs silently (no administrator rights), downloads the model with a progress bar. You can choose the folders for Ollama and for models, and move models with one button.
 - **Chat.** Streaming replies, Markdown and code blocks, several chats, a "Think" mode (shows the reasoning), attaching text files and images (for models that understand them), reply speed in tokens per second.
+- **Chat groups.** Sort chats by topic: move them with the mouse or from a menu, collapse groups, start a new chat right inside a group.
+- **Copying.** Select with the mouse, Ctrl+C and Ctrl+V, right-click menu, a "Copy" button under replies and on code blocks.
 - **Questions about your documents.** Choose a folder with PDF, DOCX, TXT or MD files and the model answers from them, showing its sources under the reply: the file and the PDF page. Click one to open the file. Everything runs on your PC; the documents are not sent anywhere and not changed.
 - **One-click helpers:** translate, fix a text, summarize, write a letter, explain code.
 - **"About the model" panel:** capabilities, size, context length, where the model runs (GPU or CPU), Ollama version.
 - **Updates:** checks for new versions of Ollama, your models and the app itself and updates them on request; chats and models stay in place.
 - **Copes with a bad connection:** an interrupted download continues on its own, and if a VPN gets in the way, the app explains what to switch.
-- **Long chats and files:** the context length is chosen to fit your memory, and if the text still does not fit, the app warns you.
+- **Long chats and files:** the context length is chosen to fit your memory, or you set it yourself for each model. If the text does not fit, the app warns you.
+- **Your own Ollama:** the app can work with Ollama at an address you enter.
 - **Clean uninstall:** "Remove everything…" deletes, at your choice, the models, Ollama and the app itself.
 - Every model change (install, switch, delete) asks for your confirmation first.
 - Interface in **Russian and English**, dark and light themes.
@@ -58,6 +62,12 @@ For earlier versions, see the [releases page](../../releases).
 | ![An answer from documents with sources and page numbers below it](docs/screenshots/en/06-documents.png) | ![Helpers: cards in a new chat](docs/screenshots/en/07-helpers.png) |
 |:--|:--|
 | An answer from documents and its sources | Helpers in a new chat |
+
+![Chat groups in the side panel and the menu for moving a chat](docs/screenshots/en/08-groups.png)
+
+## Chat groups
+
+The folder button above the chat list creates a group. To move a chat into it, drag the chat with the mouse, or right-click it and pick the group. The group's own menu also opens with a right-click: new chat in this group, rename, delete. When deleting, you can keep the chats; they go back to the main list.
 
 ## Questions about documents
 
@@ -79,11 +89,21 @@ Disk space: the Ollama installer and Ollama itself take about 3 GB, plus the mod
 
 ## What goes where
 
-- The chat talks to Ollama on the same computer (`127.0.0.1`); nothing is sent out.
+- The chat talks to Ollama on the same computer (`127.0.0.1`); nothing is sent out. The one exception is when you enter an Ollama address on another computer and confirm it yourself.
 - The network is used only to download Ollama from ollama.com and models from registry.ollama.ai and huggingface.co, to search on the Hugging Face tab, and to check for and download updates (GitHub, the Ollama registry, Hugging Face).
 - If a system proxy is turned on in Windows, model downloads go through it.
 - Settings, chats and the document index (it contains the text of your files) live in `%APPDATA%\LocalAI`; you can delete the index in the "My documents" window; no accounts, no telemetry.
 - On exit the app stops Ollama if it started it. An Ollama that was already running keeps running.
+
+## Your own Ollama address and context length
+
+By default there is nothing to set up: the app starts Ollama on your PC by itself. If you already have your own Ollama, open "Your computer" → "Ollama address" → "Change…", enter the address, for example `http://127.0.0.1:11435`, and click "Save".
+
+- The app only uses Ollama at your own address: it does not start, stop, update or remove it.
+- If the address leads to another computer, the app warns you that your messages, images, files and document fragments will be sent there, and switches only after you agree.
+- "Back to standard" puts everything back as it was.
+
+The context length is how much text the model sees at once. Set it in the "About the model" panel (click the model name above the chat), separately for each model. "Auto" is right almost every time; "From Modelfile" uses the value set in the model itself; your own value is a number or a short form such as `32k`. A longer context needs more video memory and can make replies slower.
 
 ## Models from Hugging Face
 
@@ -101,6 +121,7 @@ The error “resolves to non-public 198.18…” means that your VPN replaces si
 
 ## Moving from older versions
 
+- **From 1.2:** the app offers the update by itself, click "Update".
 - **From 1.1:** the app offers the update by itself, click "Update". If it does not (on PCs with the certificate error 1.1 cannot see the update), replace `LocalAI.exe` by hand once.
 - **From 1.0:** that version could not update itself, so replace `LocalAI.exe` by hand once.
 
