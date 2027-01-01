@@ -29,7 +29,15 @@
     <svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 21s-7.5-4.6-9.3-9.2C1.5 8.5 3.4 5.5 6.6 5.5c2 0 3.6 1.1 5.4 3 1.8-1.9 3.4-3 5.4-3 3.200 0 5.100 3 3.900 6.300C19.500 16.400 12 21 12 21z" fill="currentColor"/></svg>
     <span data-i18n="help">Помощь проекту</span>
   </button>
+  <button class="help-btn contact" id="contactBtn">
+    <svg viewBox="0 0 24 24" width="16" height="16"><path d="M2 11.5 22 3l-3.5 18-6-4.5-3 3v-5L18 7 7 13.5z" fill="currentColor"/></svg>
+    <span data-i18n="contacts">Контакты</span>
+  </button>
 </header>
+
+<!-- новая версия программы -->
+<div class="updbar" id="updBar" hidden></div>
+
 
 <main>
   <!-- сканирование -->
@@ -112,6 +120,7 @@
     <div class="modal-head"><h2 data-i18n="yourPc"></h2><button class="icon-btn" id="pcClose" aria-label="Close">✕</button></div>
     <div class="modal-body"><div class="stats" id="pcStats"></div>
       <div id="pcPaths"></div>
+      <p class="muted small" id="pcVersion"></p>
       <div class="row"><button class="btn sm" id="pcRecheck"></button><span style="flex:1"></span><button class="btn sm danger-fill" id="pcUninstall" data-i18n="uninstallBtn"></button></div></div>
   </div>
 </div>

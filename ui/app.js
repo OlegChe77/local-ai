@@ -17,11 +17,12 @@ const S = {
   lang: store.get('lang', (navigator.language || 'ru').toLowerCase().startsWith('ru') ? 'ru' : 'en'),
   theme: store.get('theme', matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
   view: 'scan', st: null, sel: null, model: store.get('model', null),
-  chats: store.get('chats', []), chat: store.get('chat', null), think: store.get('think', false),
+  chats: [], chat: store.get('chat', null), think: store.get('think', false),
   streaming: null, job: null, poll: null, jobTried: null,
   upd: null, updBusy: false, pending: [], pendingFiles: [],
   stat: null, statFor: null, speed: store.get('speed', {}), pcBusy: false,
   pathEdit: null, pathErr: '', pathBusy: false,
+  app: null, appLater: '',
 };
 
 const t = (k, v = {}) => (I18N[S.lang][k] ?? I18N.ru[k] ?? k).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? '');
@@ -61,9 +62,10 @@ function applyLang() {
   document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll('#langSeg button').forEach((b) => b.classList.toggle('on', b.dataset.lang === S.lang));
   $('#helpBtn').title = t('helpTip');
+  $('#contactBtn').title = t('contactTip');
   $('#themeBtn').title = t('theme');
   $('#input').placeholder = t('placeholder');
-  render();
+  renderAppUpdate(); render();
 }
 function applyTheme() { document.documentElement.dataset.theme = S.theme; }
 function show(view) {
@@ -256,13 +258,13 @@ function renderInstall() {
     const pct = finished ? 100 : active ? j.percent : 0;
     let info = t('waiting');
     if (finished) info = t('done');
-    else if (active) info = `${t('ph_' + (j.phase || 'start'))}` + (j.total && counted ? ` — ${fmtB(j.done)} / ${fmtB(j.total)}${fmtSpeed(j.speed)}` : '');
+    else if (active) info = `${t('ph_' + (j.phase || 'start'), { n: j.attempt })}` + (j.total && counted ? ` — ${fmtB(j.done)} / ${fmtB(j.total)}${fmtSpeed(j.speed)}` : '');
     return `<div class="step ${!finished && !active ? 'pending' : ''}">
       <div class="step-head"><span>${i + 1}. ${t('step_' + s)}${s === 'model' && m ? ` · ${esc(m.title)}` : ''}</span><small>${pct && !busy ? Math.round(pct) + '%' : ''}</small></div>
       <div class="bar ${busy ? 'busy' : ''}"><i style="width:${busy ? 100 : pct}%"></i></div>
       <small class="muted">${info}</small></div>`;
   }).join('');
-  const err = j.state === 'error' ? `<p class="err small">${esc(errText(j.error))}</p>` : '';
+  const err = j.state === 'error' ? errHTML(j.error) : '';
   const un = j.kind === 'uninstall';
   $('#instNote').innerHTML = err || (j.state === 'running' ? t(un ? 'uNote' : 'installNote') : '');
   const failed = j.state === 'error' || j.state === 'cancelled';
@@ -283,6 +285,11 @@ async function retryJob(j) {
 function errText(e) {
   const code = (e || '').split(':')[0];
   return I18N[S.lang]['err_' + code] ? t('err_' + code) : e;
+}
+// Ошибка «код:подробности»: понятное объяснение, а исходный текст — под «Подробности» (его просят при обращении за помощью).
+function errHTML(e) {
+  const text = errText(e), raw = (e || '').slice((e || '').indexOf(':') + 1);
+  return `<div class="errbox small"><p class="err">${esc(text)}</p>${text !== e && raw !== e ? `<details><summary>${t('details')}</summary><pre>${esc(raw)}</pre></details>` : ''}</div>`;
 }
 
 /* ---------- каталог моделей ---------- */
@@ -431,6 +438,7 @@ function renderPc() {
   $('#pcStats').innerHTML = hwStatsHTML(S.st.hw);
   $('#pcPaths').innerHTML = pathsHTML();
   bindPaths($('#pcPaths'));
+  $('#pcVersion').textContent = `Local AI ${S.st.version}`;
   const b = $('#pcRecheck');
   b.disabled = S.pcBusy; b.textContent = S.pcBusy ? t('checking') : t('recheck');
 }
@@ -575,24 +583,47 @@ function renderTools(caps) {
 
 /* ---------- чат ---------- */
 const curChat = () => S.chats.find((c) => c.id === S.chat);
-const saveChats = () => {
-  const list = S.chats.slice(0, 50);
-  if (!store.set('chats', list)) {
-    // Картинки и файлы тяжёлые: при переполнении хранилища убираем их сначала из других чатов, потом отовсюду.
-    const strip = (c) => ({ ...c, messages: c.messages.map((m) => {
-      if (m.images) m = { ...m, images: undefined, imagesDropped: true };
-      if (m.files?.some((f) => f.text != null)) m = { ...m, files: m.files.map((f) => ({ name: f.name, size: f.size })) };
-      return m;
-    }) });
-    if (!store.set('chats', list.map((c) => (c.id === S.chat ? c : strip(c))))) store.set('chats', list.map(strip));
-  }
+// Чаты хранит программа (по файлу на чат, см. app/chats.py); запись и удаление — строго по очереди.
+let saveQueue = Promise.resolve(), saveFailed = false;
+const filled = (m) => m.role === 'user' || m.content || m.thinking || m.error;
+function queueChat(path, body) {
+  const data = JSON.stringify(body);   // снимок сейчас: пока очередь дойдёт, чат изменится
+  saveQueue = saveQueue.then(async () => {
+    const r = await (await api(path, JSON.parse(data))).json();
+    if (!r.ok) throw new Error(r.error);
+    saveFailed = false;
+  }).catch(() => { if (!saveFailed) renderAttach(t('saveErr')); saveFailed = true; });
+  return saveQueue;
+}
+function saveChat(c) {
   store.set('chat', S.chat);
-};
+  if (!c || !c.messages.some(filled)) return saveQueue;   // пустой чат не храним
+  return queueChat('/api/chats/save', { ...c, messages: c.messages.filter(filled).map((m) => { const { status, ...rest } = m; return rest; }) });
+}
+async function loadChats() {
+  S.chats = await getJSON('/api/chats');
+  // Версия 1.0 держала чаты в localStorage — переносим. Убираем оттуда, только когда программа записала все.
+  const old = store.get('chats', null);
+  if (!Array.isArray(old)) return;
+  const have = new Set(S.chats.map((c) => c.id));
+  let ok = true;
+  for (const c of old) {
+    if (!c?.messages?.length || have.has(c.id)) continue;
+    const moved = { ...c, created: parseInt(c.id, 36) || 0 };
+    try {
+      if (!(await (await api('/api/chats/save', moved)).json()).ok) throw new Error();
+    } catch { ok = false; }
+    S.chats.push(moved);
+  }
+  S.chats.sort((x, y) => (y.created || 0) - (x.created || 0));
+  if (ok) localStorage.removeItem('chats');
+}
 function newChat() {
   const c = curChat();
   if (c && !c.messages.length) return;
-  const n = { id: Date.now().toString(36), title: t('newChat'), messages: [] };
-  S.chats.unshift(n); S.chat = n.id; saveChats();
+  const now = Date.now(), n = { id: now.toString(36), created: now, title: t('newChat'), messages: [] };
+  S.chats = S.chats.filter((x) => x.messages.length);
+  S.chats.unshift(n); S.chat = n.id; store.set('chat', S.chat);
 }
 function ensureModel() {
   const ids = installedIds();
@@ -611,7 +642,7 @@ function renderChat() {
   $('#chatList').innerHTML = S.chats.map((c) => `<div class="chat-item ${c.id === S.chat ? 'on' : ''}" data-id="${c.id}">
     <span>${esc(c.title)}</span><button title="${t('deleteChat')}" data-del="${c.id}">✕</button></div>`).join('');
   $('#chatList').querySelectorAll('.chat-item').forEach((el) => {
-    el.onclick = () => { if (S.streaming) return; S.chat = el.dataset.id; saveChats(); renderChat(); };
+    el.onclick = () => { if (S.streaming) return; S.chat = el.dataset.id; store.set('chat', S.chat); renderChat(); };
   });
   $('#chatList').querySelectorAll('[data-del]').forEach((b) => {
     b.onclick = (e) => {
@@ -619,7 +650,8 @@ function renderChat() {
       S.chats = S.chats.filter((c) => c.id !== b.dataset.del);
       if (S.chat === b.dataset.del) S.chat = null;
       if (!S.chats.length) newChat(); else if (!S.chat) S.chat = S.chats[0].id;
-      saveChats(); renderChat();
+      queueChat('/api/chats/delete', { id: b.dataset.del });
+      store.set('chat', S.chat); renderChat();
     };
   });
   renderMessages();
@@ -653,7 +685,15 @@ function bubbleInner(m, live) {
   const think = m.thinking ? `<details class="think" ${thinkingNow ? 'open' : ''}><summary>${thinkingNow ? `<span class="dots">${t('thinkingNow')}</span>` : t('thinking')}</summary>${esc(m.thinking).replace(/\n/g, '<br>')}</details>` : '';
   // До первого токена пузырь пуст — показываем, что происходит (загрузка модели в память может идти долго).
   const wait = thinkingNow && !m.thinking ? `<div class="typing"><span class="spin"></span><span class="dots">${t(m.status === 'loading' ? 'loadingModel' : 'waitReply')}</span></div>` : '';
-  return `${think}${wait}<div class="md ${live && !wait ? 'cursor' : ''}">${m.error ? `<span class="err">${esc(m.error)}</span>` : md(m.content)}</div>`;
+  return `${think}${wait}<div class="md ${live && !wait ? 'cursor' : ''}">${md(m.content)}${m.error ? errHTML(m.error) : ''}</div>${noteHTML(m, live)}`;
+}
+
+// Пояснения под ответом: диалог не поместился в контекст, ответ оборвался.
+function noteHTML(m, live) {
+  const out = [];
+  if (m.warn) out.push(t('ctx_' + m.warn.kind, { ctx: fmtNum(m.warn.ctx), need: fmtNum(m.warn.need) }));
+  if (!live && m.cut) out.push(t('cut_' + m.cut));
+  return out.map((x) => `<div class="mnote">${esc(x)}</div>`).join('');
 }
 
 /* мини-Markdown: экранирование, затем разметка */
@@ -705,9 +745,13 @@ async function send(text) {
   S.streaming = ctrl; setSendMode(true);
   $('#input').value = ''; autosize();
   popFrom = c.messages.length - 2; renderChat(); popFrom = Infinity;
-  const history = c.messages.slice(0, -1).map((m) => (m.images ? { role: m.role, content: withFiles(m), images: m.images } : { role: m.role, content: withFiles(m) }));
+  // Сообщение сохраняем сразу, ответ — по ходу: окно могут закрыть раньше, чем он закончится.
+  reply.cut = 'closed'; saveChat(c);
+  let saved = Date.now();
+  // Неудавшиеся ответы (пустые, с ошибкой) модели не показываем.
+  const history = c.messages.slice(0, -1).filter((m) => m.role === 'user' || m.content).map((m) => (m.images ? { role: m.role, content: withFiles(m), images: m.images } : { role: m.role, content: withFiles(m) }));
   // Перерисовка по таймеру, а не requestAnimationFrame: rAF замирает, если WebView2 считает окно перекрытым.
-  let frame = 0;
+  let frame = 0, finish = null;
   const paint = () => { frame = 0; const box = $('#messages'); const near = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     const bub = box.querySelector('.msg.ai:last-child .bubble');
     if (bub) {
@@ -728,7 +772,9 @@ async function send(text) {
         const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
         if (!line) continue;
         const o = JSON.parse(line);
-        if (o.error) { reply.error = o.error === 'engine_not_running' ? t('engineDown') : `${t('chatError')}: ${o.error}`; }
+        if (o.error) reply.error = errText(o.error) !== o.error ? o.error : `${t('chatError')}: ${o.error}`;
+        if (o.warn) reply.warn = { kind: o.warn, ctx: o.ctx, need: o.need };
+        if (o.done_reason === 'length') finish = 'length';
         if (o.status) reply.status = o.status;
         const mm = o.message || {};
         if (mm.content) reply.content += mm.content;
@@ -736,16 +782,18 @@ async function send(text) {
         // Последняя строка потока Ollama: eval_count токенов за eval_duration наносекунд.
         if (o.done && o.eval_count && o.eval_duration) { S.speed[model] = o.eval_count / (o.eval_duration / 1e9); store.set('speed', S.speed); }
         if (!frame) frame = setTimeout(paint, 40);
+        if (Date.now() - saved > 3000) { saved = Date.now(); saveChat(c); }
       }
     }
   } catch (e) {
     if (e.name !== 'AbortError') reply.error = `${t('chatError')}: ${e.message}`;
   }
   clearTimeout(frame);
-  delete reply.status;
+  delete reply.status; delete reply.cut;
+  if (finish) reply.cut = finish;
   S.streaming = null; setSendMode(false);
   if (!reply.content && !reply.thinking && !reply.error) c.messages.pop();
-  saveChats(); renderChat();
+  saveChat(c); renderChat();
   if (S.model === model) loadStats();
 }
 function setSendMode(stop) {
@@ -807,8 +855,37 @@ $('#pcModal').onclick = (e) => { if (e.target.id === 'pcModal') $('#pcModal').hi
 $('#modelsClose').onclick = () => { $('#modelsModal').hidden = true; };
 $('#modelsModal').onclick = (e) => { if (e.target.id === 'modelsModal') $('#modelsModal').hidden = true; };
 $('#helpBtn').onclick = async () => { try { await api('/api/help', {}); } catch { window.open('https://dalink.to/olegche', '_blank'); } };
+$('#contactBtn').onclick = async () => { try { await api('/api/contacts', {}); } catch { window.open('https://t.me/ZeroCool77', '_blank'); } };
 $('#themeBtn').onclick = () => { S.theme = S.theme === 'dark' ? 'light' : 'dark'; store.set('theme', S.theme); applyTheme(); };
 document.querySelectorAll('#langSeg button').forEach((b) => { b.onclick = () => { S.lang = b.dataset.lang; store.set('lang', S.lang); applyLang(); }; });
+
+/* ---------- новая версия программы ---------- */
+function renderAppUpdate() {
+  const u = S.app, bar = $('#updBar');
+  bar.hidden = !u || !(u.busy || u.error || (u.available && S.appLater !== u.latest));
+  if (bar.hidden) return;
+  const text = u.busy ? t(u.phase === 'restart' ? 'appRestart' : 'appLoading', { v: u.latest, pct: u.percent })
+    : u.phase === 'demo' ? t('appDemo') : u.error ? errText(u.error) : t('appAvail', { v: u.latest });
+  bar.innerHTML = `<span class="${u.error ? 'err' : ''}">${esc(text)}</span>`
+    + (u.busy ? '' : `<button class="btn sm primary" id="appUpd">${t(!u.auto ? 'appPage' : u.error ? 'retry' : 'update')}</button>`
+      + (u.error ? `<button class="btn sm" id="appPage">${t('appPage')}</button>` : '') + `<button class="btn sm" id="appLater">${t('later')}</button>`);
+  if (u.busy) return;
+  $('#appUpd').onclick = applyAppUpdate;
+  if ($('#appPage')) $('#appPage').onclick = () => api('/api/app-update', { page: true });
+  $('#appLater').onclick = () => { S.appLater = u.latest; S.app = { ...u, error: '', phase: '' }; renderAppUpdate(); };
+}
+async function pollApp() {
+  try { S.app = await getJSON('/api/app-update'); } catch { return; /* программа закрывается */ }
+  renderAppUpdate();
+  clearTimeout(S.appTimer);
+  S.appTimer = setTimeout(pollApp, S.app.busy ? 500 : S.app.latest ? 600000 : 15000);
+}
+async function applyAppUpdate() {
+  if (S.streaming) S.streaming.abort();
+  const r = await (await api('/api/app-update', {})).json();
+  if (r.error) { S.app = { ...S.app, error: r.error }; return renderAppUpdate(); }
+  if (!r.page) pollApp();
+}
 
 /* ---------- запуск ---------- */
 async function boot() {
@@ -816,6 +893,8 @@ async function boot() {
   setInterval(() => api('/api/ping').catch(() => {}), 4000);
   S.st = await getJSON('/api/state');
   $('#demoBadge').hidden = !S.st.demo;
+  await loadChats();
+  pollApp();
   const job = await getJSON('/api/job');
   if (job && job.state === 'running') { S.job = job; return watchJob(); }
   if (installedIds().length) { ensureModel(); show('chat'); } else show('welcome');

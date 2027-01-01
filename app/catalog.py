@@ -95,8 +95,9 @@ def recommend(hw, engine_installed=True, engine_free_gb=None):
             disk_ok = hw["disk_free_gb"] >= m["size"] + engine_need + 1
         else:
             disk_ok = hw["disk_free_gb"] >= m["size"] + 1 and engine_free_gb >= engine_need + 1
-        # fits — подходит этому ПК: целиком в видеопамяти или умеренная модель на CPU/смешанном режиме.
-        ok = mode == "gpu" or (mode in ("mixed", "cpu") and m["size"] <= CPU_DENSE_LIMIT)
+        # fits — подходит этому ПК: целиком в видеопамяти, умеренная модель на CPU/смешанном режиме
+        # или MoE (fast_cpu): она быстрая и мимо видеокарты, лишь бы хватило ОЗУ.
+        ok = mode == "gpu" or (mode in ("mixed", "cpu") and (m["size"] <= CPU_DENSE_LIMIT or m.get("fast_cpu", False)))
         rows.append({**m, "mode": mode, "disk_ok": disk_ok, "fits": disk_ok and ok})
 
     def fits(r, modes):

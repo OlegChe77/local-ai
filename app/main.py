@@ -56,13 +56,19 @@ class Api:
 
 
 def main():
+    if sys.argv[1:2] == ["--apply-update"]:   # мы — новая версия из папки update: ставим себя вместо старой
+        import updater
+        return updater.run_installer(sys.argv[2:], log)
+    import single
+    if not single.claim():
+        return
     import engine
     import server
     srv, url = server.start()
     try:
         try:
             import webview
-            win = webview.create_window("Local AI", url, width=1120, height=760, min_size=(820, 560),
+            win = webview.create_window(single.TITLE, url, width=1120, height=760, min_size=(820, 560),
                                         background_color="#0b0d14", js_api=Api())
 
             def close_on_quit():   # после полного удаления страница просит закрыть окно

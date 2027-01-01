@@ -1,10 +1,13 @@
 """Движок Ollama: поиск, скачивание/установка, запуск, загрузка моделей. LOCALAI_DEMO=1 — имитация без сети."""
 import hashlib
+import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,7 +21,13 @@ REGISTRY = "https://registry.ollama.ai"
 MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 NO_WINDOW = 0x08000000
 DETACHED = 0x00000008
-UA = {"User-Agent": "LocalAI-Installer/1.0"}
+ROOT = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+try:
+    with open(os.path.join(ROOT, "VERSION"), encoding="utf-8") as _f:
+        APP_VERSION = _f.read().strip()
+except OSError:
+    APP_VERSION = "0"
+UA = {"User-Agent": f"LocalAI-Installer/{APP_VERSION}"}
 DEMO = os.environ.get("LOCALAI_DEMO") == "1"
 
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "LocalAI")
@@ -30,6 +39,14 @@ UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
 _demo = {"engine": False, "models": [], "version": "0.40.0", "latest": "0.40.13", "fresh": set(), "models_dir": ""}
 _show_cache = {}
 _shutting = False
+
+# К самой Ollama — всегда напрямую: системный прокси Windows часто включён без исключения для 127.0.0.1,
+# и urllib послал бы через него и локальные запросы.
+_local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def local_open(req, timeout):
+    return _local.open(req, timeout=timeout)
 
 
 # ---------- настройки и папки ----------
@@ -233,15 +250,35 @@ def set_engine_dir(path):
 
 
 def _switch_models_dir(path):
-    kill_ollama()
+    stop_for_files()
     os.makedirs(path, exist_ok=True)
     _set_user_env("OLLAMA_MODELS", None if _norm(path) == _norm(DEFAULT_MODELS_DIR) else path)
     _show_cache.clear()
 
 
 # ---------- состояние движка ----------
-def _kill_by_name(names):
-    """Завершить процессы по имени файла через WinAPI: taskkill /IM на этом ПК их не видит (сломан WMI)."""
+TRAY, SERVER = "ollama app.exe", "ollama.exe"
+PID_FILE = os.path.join(DATA_DIR, "ollama.pid")   # какой «ollama serve» запустили мы: «pid время_создания»
+_serve = {"foreign": None, "proxy": None}   # foreign: Ollama работала до нас (None — ещё не смотрели); proxy — с каким запустили
+
+
+def _k32():
+    import ctypes
+    from ctypes import wintypes as w
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = k.OpenProcess.restype = w.HANDLE
+    k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [w.HANDLE, ctypes.c_void_p]
+    k.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
+    k.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    k.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+    k.GetProcessTimes.argtypes = [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4
+    return k
+
+
+def _processes():
+    """[(pid, родитель, имя файла)] через WinAPI: WMI и taskkill /IM на части ПК сломаны."""
     import ctypes
     from ctypes import wintypes
 
@@ -251,42 +288,108 @@ def _kill_by_name(names):
                     ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
                     ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
 
-    k32 = ctypes.windll.kernel32
-    k32.CreateToolhelp32Snapshot.restype = k32.OpenProcess.restype = wintypes.HANDLE
-    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
-    for a in ("TerminateProcess", "WaitForSingleObject", "CloseHandle"):
-        getattr(k32, a).argtypes = [wintypes.HANDLE] + ([wintypes.UINT] if a == "TerminateProcess" else
-                                                        [wintypes.DWORD] if a == "WaitForSingleObject" else [])
-    snap = k32.CreateToolhelp32Snapshot(0x2, 0)   # TH32CS_SNAPPROCESS
-    pids, e = [], Entry()
+    k, out, e = _k32(), [], Entry()
+    snap = k.CreateToolhelp32Snapshot(0x2, 0)   # TH32CS_SNAPPROCESS
     e.dwSize = ctypes.sizeof(Entry)
-    ok = k32.Process32FirstW(snap, ctypes.byref(e))
+    ok = k.Process32FirstW(snap, ctypes.byref(e))
     while ok:
-        if e.szExeFile.lower() in names:
-            pids.append((names.index(e.szExeFile.lower()), e.th32ProcessID))
-        ok = k32.Process32NextW(snap, ctypes.byref(e))
-    k32.CloseHandle(snap)
-    for _, pid in sorted(pids):   # сначала трей, иначе он перезапустит сервер
-        h = k32.OpenProcess(0x0001 | 0x00100000, False, pid)   # PROCESS_TERMINATE | SYNCHRONIZE
+        out.append((e.th32ProcessID, e.th32ParentProcessID, e.szExeFile.lower()))
+        ok = k.Process32NextW(snap, ctypes.byref(e))
+    k.CloseHandle(snap)
+    return out
+
+
+def _proc_info(pid):
+    """(полный путь exe, время создания) или ("", 0)."""
+    import ctypes
+    from ctypes import wintypes
+    k = _k32()
+    h = k.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return "", 0
+    buf, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+    path = buf.value if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
+    t = [wintypes.FILETIME() for _ in range(4)]
+    born = (t[0].dwHighDateTime << 32 | t[0].dwLowDateTime) if k.GetProcessTimes(h, *map(ctypes.byref, t)) else 0
+    k.CloseHandle(h)
+    return path, born
+
+
+def _terminate(pids):
+    k = _k32()
+    for pid in pids:
+        h = k.OpenProcess(0x0001 | 0x00100000, False, pid)   # PROCESS_TERMINATE | SYNCHRONIZE
         if h:
-            k32.TerminateProcess(h, 1)
-            k32.WaitForSingleObject(h, 3000)
-            k32.CloseHandle(h)
-    return len(pids)
+            k.TerminateProcess(h, 1)
+            k.WaitForSingleObject(h, 3000)
+            k.CloseHandle(h)
+
+
+def _our_serve():
+    """pid нашего «ollama serve» (и после аварийного закрытия программы — по файлу), если он ещё жив."""
+    try:
+        with open(PID_FILE, encoding="utf-8") as f:
+            pid, born = map(int, f.read().split())
+    except (OSError, ValueError):
+        return None
+    path, now_born = _proc_info(pid)
+    return pid if path.lower().endswith(SERVER) and now_born == born else None
 
 
 def kill_ollama():
-    """Трей «ollama app.exe», сервер и процессы-раннеры (держат видеопамять).
-    Под тем же замком, что и запуск: иначе идущий запуск оживит движок сразу после остановки."""
+    """Остановить Ollama: нашу (serve с раннерами — они держат видеопамять) и всё, что запущено из папки движка
+    (трей, сервер). Ollama из чужой папки — например, встроенную в другую программу — не трогаем.
+    Под тем же замком, что и запуск: иначе идущий запуск оживит движок сразу после остановки.
+    False — порт по-прежнему занят чужой Ollama."""
     with _start_lock:
-        _kill_by_name(["ollama app.exe", "ollama.exe", "ollama_llama_server.exe"])
+        home, ours, procs = engine_dir(), _our_serve(), _processes()
+        order = {}
+        for pid, _, name in procs:
+            if pid == ours or (("ollama" in name or "llama" in name) and _inside(_proc_info(pid)[0] or "?:", home)):
+                order[pid] = 0 if name == TRAY else 1 if name == SERVER else 2
+        grew = True
+        while grew:   # потомки: раннеры модели
+            kids = [pid for pid, parent, name in procs if parent in order and pid not in order and "llama" in name]
+            order.update(dict.fromkeys(kids, 2))
+            grew = bool(kids)
+        _terminate(sorted(order, key=order.get))   # сначала трей, иначе он перезапустит сервер
+        try:
+            os.remove(PID_FILE)
+        except OSError:
+            pass
         end = time.time() + 5
-        while _port_open() and time.time() < end:
+        while order and _port_open() and time.time() < end:
             time.sleep(0.2)
+        return not _port_open()
+
+
+def stop_for_files():
+    """Остановка перед работой с файлами моделей или движка: чужая Ollama может держать те же файлы."""
+    if not kill_ollama():
+        raise RuntimeError("foreign_ollama")
+
+
+_used = set()   # модели, которые в чужую Ollama загрузили мы
+
+
+def note_use(model):
+    if _serve["foreign"] and not loaded(model):
+        _used.add(model)
+
+
+def _unload_used():
+    """Чужую Ollama не гасим, но свои модели из видеопамяти убираем."""
+    for m in _used:
+        try:
+            local_open(urllib.request.Request(BASE + "/api/generate", headers={"Content-Type": "application/json"},
+                                              data=json.dumps({"model": m, "keep_alive": 0}).encode()), timeout=10).read()
+        except Exception:
+            pass
 
 
 def shutdown(wait=900):
-    """Закрытие программы: отменяем задачу и ждём её конца (установщик Ollama прервать нельзя), потом гасим Ollama."""
+    """Закрытие программы: отменяем задачу и ждём её конца (установщик Ollama прервать нельзя), потом гасим Ollama,
+    если запустили её мы. Ollama, которая работала до нас, остаётся."""
     global _shutting
     _shutting = True
     job = _job
@@ -295,7 +398,11 @@ def shutdown(wait=900):
         end = time.time() + wait
         while job.state == "running" and time.time() < end:
             time.sleep(0.3)
-    if not DEMO:
+    if DEMO:
+        return
+    if _serve["foreign"]:
+        _unload_used()
+    else:
         kill_ollama()
 
 
@@ -312,7 +419,7 @@ def api_up():
     if not _port_open():
         return False
     try:
-        urllib.request.urlopen(BASE + "/api/version", timeout=1.5).read()
+        local_open(BASE + "/api/version", timeout=1.5).read()
         return True
     except Exception:
         return False
@@ -331,7 +438,11 @@ _start_lock = threading.Lock()
 def ensure_running(timeout=40, own=False):
     """own — вызов из самой задачи. Чужим вызовам (чат, состояние) нельзя поднимать движок, пока задача
     его намеренно остановила: при переносе он запустится со старой папкой, при установке — займёт файлы."""
-    if DEMO or api_up():
+    if DEMO:
+        return True
+    if api_up():
+        if _serve["foreign"] is None:
+            _serve["foreign"] = _our_serve() is None
         return True
     with _start_lock:   # состояние и чат могут спросить одновременно — запускаем один сервер
         if api_up():
@@ -344,8 +455,18 @@ def ensure_running(timeout=40, own=False):
             return False
         # Только NO_WINDOW: с DETACHED_PROCESS у serve нет консоли, и каждый его дочерний ollama/llama-server
         # (раннер модели) получает собственное чёрное окно. Со скрытой консолью дети наследуют её.
-        subprocess.Popen([exe, "serve"], creationflags=NO_WINDOW,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proxy = system_proxy()
+        proc = subprocess.Popen([exe, "serve"], creationflags=NO_WINDOW, env=_serve_env(proxy),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _serve["proxy"] = proxy
+        # Задача (обновление, перенос) перезапускает движок сама: если до нас он работал, таким и останется.
+        _serve["foreign"] = bool(own and _serve["foreign"])
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(PID_FILE, "w", encoding="utf-8") as f:
+                f.write(f"{proc.pid} {_proc_info(proc.pid)[1]}")
+        except OSError:
+            pass
         end = time.time() + timeout
         while time.time() < end:
             if api_up():
@@ -356,15 +477,41 @@ def ensure_running(timeout=40, own=False):
 
 def wake():
     """Мы гасим Ollama при выходе, значит, при запуске поднимаем её сами — иначе список моделей пуст."""
-    if not api_up() and find_exe():
+    if api_up() or find_exe():
         ensure_running()
+
+
+def system_proxy():
+    """Прокси из настроек Windows («http://127.0.0.1:10809») или "". Ollama сама их не видит — только HTTPS_PROXY."""
+    if os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"):
+        return ""   # задан пользователем — унаследуется как есть
+    try:
+        p = urllib.request.getproxies_registry()
+    except Exception:
+        return ""
+    return re.sub(r"^socks4?://", "socks5://", p.get("https") or p.get("http") or p.get("socks") or "")
+
+
+def _serve_env(proxy):
+    env = dict(os.environ)
+    if proxy:
+        # Только HTTPS_PROXY: HTTP_PROXY мешает клиентам Ollama обращаться к ней по http.
+        env["HTTPS_PROXY"] = proxy
+        env["NO_PROXY"] = ",".join(filter(None, (env.get("NO_PROXY"), "localhost,127.0.0.1")))
+    return env
+
+
+def _sync_proxy():
+    """Прокси в Windows включили или выключили (VPN) уже после запуска Ollama — перезапускаем нашу с новым."""
+    if not _serve["foreign"] and _serve["proxy"] is not None and system_proxy() != _serve["proxy"] and _our_serve():
+        kill_ollama()
 
 
 def _tags():
     if not _port_open():
         return []
     try:
-        return json.load(urllib.request.urlopen(BASE + "/api/tags", timeout=5)).get("models", [])
+        return json.load(local_open(BASE + "/api/tags", timeout=5)).get("models", [])
     except Exception:
         return []
 
@@ -388,7 +535,7 @@ def show(name, digest=""):
         try:
             req = urllib.request.Request(BASE + "/api/show", data=json.dumps({"model": name}).encode(),
                                          headers={"Content-Type": "application/json"})
-            _show_cache[key] = json.load(urllib.request.urlopen(req, timeout=10))
+            _show_cache[key] = json.load(local_open(req, timeout=10))
         except Exception:
             return {}
     return _show_cache[key]
@@ -404,7 +551,7 @@ def version():
     if not _port_open():
         return ""
     try:
-        return json.load(urllib.request.urlopen(BASE + "/api/version", timeout=3)).get("version", "")
+        return json.load(local_open(BASE + "/api/version", timeout=3)).get("version", "")
     except Exception:
         return ""
 
@@ -421,13 +568,7 @@ def _where(p):
 
 def loaded(name):
     """Модель уже в памяти (по /api/ps)? Если нет, первый ответ начнётся только после её загрузки."""
-    if not _port_open():
-        return False
-    try:
-        ps = json.load(urllib.request.urlopen(BASE + "/api/ps", timeout=3)).get("models", [])
-    except Exception:
-        return False
-    return any(name in (p.get("name"), p.get("model")) for p in ps)
+    return any(name in (p.get("name"), p.get("model")) for p in _ps())
 
 
 def model_info(name):
@@ -445,18 +586,94 @@ def model_info(name):
     sh = show(name, tag.get("digest", ""))
     mi, det = sh.get("model_info") or {}, sh.get("details") or tag.get("details") or {}
     arch = mi.get("general.architecture", "")
-    ps = []
-    try:
-        ps = json.load(urllib.request.urlopen(BASE + "/api/ps", timeout=3)).get("models", [])
-    except Exception:
-        pass
-    loaded = next((p for p in ps if name in (p.get("name"), p.get("model"))), None)
+    loaded = next((p for p in _ps() if name in (p.get("name"), p.get("model"))), None)
     return {"id": name, "size": round(tag.get("size", 0) / 1024 ** 3, 2),
             "params": det.get("parameter_size", ""), "quant": det.get("quantization_level", ""),
             "family": det.get("family", ""),
             "ctx_max": mi.get(f"{arch}.context_length") or (tag.get("details") or {}).get("context_length") or 0,
             "caps": catalog.caps_from_ollama(name, tag.get("capabilities") or sh.get("capabilities", [])),
             "where": _where(loaded) if loaded else None, "version": version()}
+
+
+# ---------- длина контекста ----------
+CTX_STEPS = (4096, 8192, 16384, 32768, 65536)
+
+
+def _kv_gb(mi, ctx):
+    """Сколько ГиБ займёт память контекста (KV-кэш, f16) — по размерностям модели из /api/show."""
+    a = mi.get("general.architecture", "")
+    num = lambda k: (lambda v: sum(v) / len(v) if isinstance(v, list) and v else v)(mi.get(f"{a}.{k}")) or 0   # noqa: E731
+    layers, heads = num("block_count"), num("attention.head_count")
+    if not layers or not heads:
+        return ctx / 8192 * 1.5   # размерности неизвестны — с запасом
+    kv_heads = num("attention.head_count_kv") or heads
+    dim = num("attention.key_length") or num("embedding_length") / heads
+    rec = mi.get(f"{a}.attention.recurrent_layers")
+    if isinstance(rec, list):
+        layers = sum(1 for r in rec if not r)
+    win = num("attention.sliding_window")
+    # Со скользящим окном часть слоёв хранит только окно; долю таких слоёв берём с запасом — половину.
+    tokens = ctx if not win else ctx / 2 + min(ctx, win) / 2
+    return 2 * layers * kv_heads * dim * 2 * tokens / 1024 ** 3
+
+
+def estimate_tokens(messages):
+    """Оценка длины диалога в токенах: латиница ~3,5 символа на токен, кириллица ~2,6, цифры — по одной, знаки — почти."""
+    n = 0.0
+    for m in messages:
+        text = m.get("content") or ""
+        latin = len(re.findall(r"[A-Za-z ]", text))
+        other = len(re.findall(r"[^\x00-\x7f]", text))
+        cjk = len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", text))
+        digits = len(re.findall(r"[0-9]", text))
+        n += latin / 4.6 + (other - cjk) / 3.2 + cjk + digits * 1.05 + (len(text) - latin - other - digits) * 0.8 + 8
+        n += 1000 * len(m.get("images") or [])
+    return int(n)
+
+
+def plan_ctx(name, hw, messages, think=False):
+    """num_ctx под диалог: {"ctx", "need", "over"}. Обычно — сколько помещается в видеопамять рядом с моделью;
+    длинному диалогу или файлу — больше, пока хватает памяти. over: "last" — не влезает само сообщение,
+    "history" — Ollama молча отбросит начало диалога, None — всё помещается."""
+    tag = next((m for m in _tags() if m["name"] == name), {})
+    size = (tag.get("size") or 0) / 1024 ** 3
+    mi = show(name, tag.get("digest", "")).get("model_info") or {}
+    limit = int(mi.get(f"{mi.get('general.architecture', '')}.context_length") or 0) or CTX_STEPS[-1]
+    vram, ram = hw.get("vram_gb") or 0, hw.get("ram_gb") or 8
+    used = lambda c: size * 1.05 + 0.7 + _kv_gb(mi, c)   # noqa: E731
+    on_gpu = [c for c in CTX_STEPS if vram and used(c) <= vram * 0.9]
+    # Мимо видеокарты длинный контекст считается минутами — там потолок ниже.
+    cap = CTX_STEPS[-1] if on_gpu else 32768 if vram else 16384
+    room = [c for c in CTX_STEPS if c <= cap and used(c) <= vram * 0.9 + ram * 0.5]
+    base = min(on_gpu[-1], 16384) if on_gpu else 8192 if ram >= 15 and 8192 in room else 4096
+    need = estimate_tokens(messages)
+    want = need + (2048 if think else 1024)   # место для ответа
+    top = max(room + on_gpu + [base])
+    ctx = base if want <= base else next((c for c in CTX_STEPS if c >= want and c <= top), top)
+    ctx = min(ctx, limit)
+    now = next((p.get("context_length") or 0 for p in _ps() if name in (p.get("name"), p.get("model"))), 0)
+    if now >= ctx and now <= max(top, ctx):
+        ctx = now   # уже загружена с достаточным контекстом — не перезагружаем
+    over = None
+    if need > ctx:
+        over = "last" if estimate_tokens(messages[-1:]) > ctx else "history"
+    return {"ctx": ctx, "need": need, "over": over}
+
+
+def was_cut(plan, line):
+    """Последняя строка ответа: Ollama обрезала одно длинное сообщение? Тогда от него остаётся ровно половина
+    контекста. Ловит случаи, когда оценка длины промахнулась."""
+    if plan["over"] or b'"done":true' not in line.replace(b" ", b""):
+        return False
+    seen = json.loads(line).get("prompt_eval_count") or 0
+    return abs(seen - plan["ctx"] / 2) <= 4 and plan["need"] > plan["ctx"] * 0.6
+
+
+def _ps():
+    try:
+        return json.load(local_open(BASE + "/api/ps", timeout=3)).get("models", []) if _port_open() else []
+    except Exception:
+        return []
 
 
 # ---------- обновления ----------
@@ -522,7 +739,7 @@ def delete_model(name):
                                  data=json.dumps({"name": name}).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
-        urllib.request.urlopen(req, timeout=30).read()
+        local_open(req, timeout=30).read()
         return True
     except Exception:
         return False
@@ -540,6 +757,7 @@ class Job:
         self.speed = 0.0
         self.state = "running"      # running | done | error | cancelled
         self.error = ""
+        self.attempt = 0            # номер повтора после сбоя сети (phase = retry)
         self.cancel = False
         self._resp = None
         self._mark = (time.time(), 0)
@@ -561,7 +779,7 @@ class Job:
     def dump(self):
         return {"steps": self.steps, "step": self.step, "phase": self.phase, "model": self.model, "kind": self.kind,
                 "percent": self.percent, "done": self.done_b, "total": self.total_b,
-                "speed": self.speed, "state": self.state, "error": self.error, "target": self.target}
+                "speed": self.speed, "attempt": self.attempt, "state": self.state, "error": self.error, "target": self.target}
 
 
 class Cancelled(Exception):
@@ -600,11 +818,75 @@ def cancel(job=None):
     job = job or _job
     if job and job.state == "running":
         job.cancel = True
+        _abort(job._resp)
+
+
+def _abort(resp):
+    """Прервать чтение из другого потока. close() здесь ждал бы конца текущего чтения (у pull — минутами),
+    поэтому закрываем сам сокет."""
+    try:
+        socket.close(resp.fp.raw._sock.detach())   # shutdown() на Windows ждущий select не будит
+    except Exception:
+        pass
+
+
+# ---------- ошибки сети ----------
+RETRIES = 6                          # подряд, без единого нового байта между ними
+RETRY_WAIT = (2, 4, 8, 15, 30, 30)
+
+
+def net_error(text):
+    """Код понятной подсказки по тексту ошибки Ollama или urllib; "" — причина неизвестна."""
+    low = text.lower()
+    if "non-public" in low or "is not a public address" in low or re.search(r"\b198\.1[89]\.\d+\.\d+", low):
+        return "fakeip"
+    if "no space left" in low or "not enough space" in low or "errno 28" in low or "disk is full" in low:
+        return "disk_full"
+    if "requires a newer version of ollama" in low:
+        return "old_ollama"
+    if "file does not exist" in low or "manifest unknown" in low:
+        return "no_such_model"
+    if re.search(r"\b(403|451)\b", low) and ("forbidden" in low or "status" in low or "http error" in low):
+        return "net_denied"
+    if "no such host" in low or "getaddrinfo" in low or "dial tcp: lookup" in low:
+        return "net_dns"
+    if "certificate" in low or "x509" in low:
+        return "net_cert"
+    if any(k in low for k in ("timed out", "timeout", "deadline exceeded", "connection", "forcibly closed", "eof",
+                              "max retries", "reset by peer", "unreachable", "tls", "ssl", "wsarecv", "connectex",
+                              "incompleteread", "too many requests", "stalled", "winerror 100", "proxyconnect")) \
+            or re.search(r"\b(429|5\d\d)\b", low):
+        return "net_lost"
+    return ""
+
+
+def _with_retries(job, attempt):
+    """Повторять скачивание при временных сбоях сети: докачка идёт с того же места. Счётчик сбрасывается,
+    если между сбоями что-то скачалось."""
+    fails, best = 0, 0
+    while True:
+        phase = job.phase
         try:
-            if job._resp:
-                job._resp.close()
-        except Exception:
-            pass
+            return attempt()
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            _check(job)
+            text = str(e) or e.__class__.__name__
+            code = net_error(text) or ("net_lost" if isinstance(e, (OSError, http.client.HTTPException)) else "")
+            if job.done_b > best:
+                fails, best = 0, job.done_b
+            fails += 1
+            if code not in ("net_lost", "net_dns") or fails > RETRIES:
+                raise RuntimeError(f"{code}:{text}" if code else text) from e
+            job.phase, job.attempt, job.speed = "retry", fails, 0.0
+            end = time.time() + RETRY_WAIT[min(fails, len(RETRY_WAIT)) - 1]
+            while time.time() < end:
+                _check(job)
+                time.sleep(0.2)
+            job.phase = phase
+        finally:
+            job._resp = None
 
 
 def _check(job):
@@ -627,7 +909,7 @@ def _run(job):
             job.begin("model", "start")
             if not ensure_running(own=True):
                 raise RuntimeError("engine_not_running")
-            _pull(job)
+            _with_retries(job, lambda: _pull(job))
         job.state, job.step, job.percent = "done", "done", 100.0
     except Cancelled:
         job.state = "cancelled"
@@ -666,7 +948,7 @@ def _install_engine(job, update=False):
             if os.path.exists(f):
                 os.remove(f)
     if not os.path.exists(path):
-        _download(job, part)
+        _with_retries(job, lambda: _download(job, part))
         os.replace(part, path)
     # Подпись должна быть действительной и выданной именно Ollama, иначе файл удаляем.
     sig = subprocess.run(
@@ -678,6 +960,8 @@ def _install_engine(job, update=False):
         os.remove(path)
         raise RuntimeError(f"bad_signature:{state_ or 'unknown'}")
     job.begin("engine", "install")
+    # Установщик сам запустит Ollama; если до нас её не было — она наша, и при выходе её надо погасить.
+    _serve["foreign"] = bool(_serve["foreign"])
     if update:
         # Запущенный движок держит свои файлы — останавливаем; после установки он стартует снова.
         kill_ollama()
@@ -759,7 +1043,7 @@ def _move_models(job):
     fast = same_drive(src, dst)
     if not fast and free_gb(dst) * 1024 ** 3 < total + 512 * 1024 ** 2:
         raise RuntimeError("no_space")
-    kill_ollama()
+    stop_for_files()
     moved, copied, done = [], [], 0
     job.phase = "copy"
     try:
@@ -835,7 +1119,7 @@ def _download(job, part):
             job.tick(done, total)
     job._resp = None
     if total and done != total:
-        raise RuntimeError("download_incomplete")
+        raise ConnectionError("connection closed before the end of the file")
 
 
 def _pull(job):
@@ -853,10 +1137,16 @@ def _pull(job):
             _demo["models"].append({"id": job.model, "size": size})
         _demo["fresh"].add(job.model)
         return
+    _sync_proxy()
+    if not ensure_running(own=True):   # и после сбоя: движок мог упасть или перезапускается с новым прокси
+        raise RuntimeError("engine_not_running")
     req = urllib.request.Request(BASE + "/api/pull", headers={"Content-Type": "application/json"},
                                  data=json.dumps({"name": job.model, "stream": True}).encode())
     # Пока Ollama считает sha256 большого слоя, строк нет минутами (особенно на HDD).
-    resp = urllib.request.urlopen(req, timeout=900)
+    try:
+        resp = local_open(req, timeout=900)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(http_error_text(e)) from e
     job._resp = resp
     layers = {}
     for line in resp:
@@ -872,8 +1162,35 @@ def _pull(job):
         elif status_.startswith(("verifying", "writing")):
             job.phase = "verify"
         elif status_ == "success":
-            break
-    job._resp = None
+            return
+    raise ConnectionError("connection to Ollama closed before the end of the download")
+
+
+def http_error_text(e):
+    """Текст ошибки из тела ответа Ollama ({"error": "…"}), а не только «HTTP Error 500»."""
+    try:
+        body = e.read().decode("utf-8", "replace").strip()
+    except Exception:
+        body = ""
+    try:
+        err = json.loads(body)["error"]
+        body = err if isinstance(err, str) else err.get("message") or json.dumps(err, ensure_ascii=False)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return body[:600] or str(e)
+
+
+def chat_error(text):
+    """Известные ошибки ответа → «код:подробности», остальные — как есть."""
+    low = text.lower()
+    if "requires more system memory" in low or "out of memory" in low or "failed to allocate" in low \
+            or "unable to allocate" in low:
+        return "chat_memory:" + text
+    if "not found" in low and "model" in low:
+        return "chat_no_model:" + text
+    if "llama" in low and ("terminated" in low or "exit status" in low or "has stopped" in low):
+        return "chat_crash:" + text
+    return text
 
 
 # ---------- полное удаление ----------
@@ -885,7 +1202,6 @@ STARTUP_LNK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\St
 
 def _app_exe():
     """Сам LocalAI.exe — только у собранной программы; при запуске из исходников удалять нечего."""
-    import sys
     return sys.executable if getattr(sys, "frozen", False) else ""
 
 
@@ -972,7 +1288,7 @@ def _uninstall(job):
             job.begin("u_app", "cleanup")
             time.sleep(0.8)
         return
-    kill_ollama()
+    stop_for_files()
     mdir, edir = models_dir(), engine_dir()
     if "models" in parts:
         # Только служебные папки Ollama; чужие файлы в папке моделей остаются.
@@ -1037,7 +1353,6 @@ def _uninstall_ollama(edir, keep):
 def _schedule_self_delete():
     """Программа не может удалить себя на ходу: скрытый PowerShell ждёт выхода наших процессов
     (onefile: загрузчик-родитель и python-потомок), затем стирает exe, %APPDATA%\\LocalAI, распаковку _MEI и себя."""
-    import sys
     pids = [os.getpid()] + ([os.getppid()] if getattr(sys, "frozen", False) else [])
     targets = [DATA_DIR] + [p for p in (_app_exe(), getattr(sys, "_MEIPASS", "")) if p]
     q = lambda s: "'" + s.replace("'", "''") + "'"   # noqa: E731 — строка PowerShell

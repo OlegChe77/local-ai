@@ -7,16 +7,20 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import catalog
+import chats
 import engine
 import hw
+import updater
 
 DONATE_URL = "https://dalink.to/olegche"
+CONTACT_URL = "https://t.me/ZeroCool77"
 UI_DIR = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ui")
 TOKEN = secrets.token_urlsafe(24)
 
@@ -46,6 +50,7 @@ def build_state(refresh=False):
         "models": catalog.recommend(info, eng["installed"],
                                     None if paths["same_drive"] else paths["engine"]["free_gb"]),
         "demo": engine.DEMO,
+        "version": engine.APP_VERSION,
     }
 
 
@@ -105,6 +110,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(_updates["data"])
         if path == "/api/job":
             return self._json(engine.current_job())
+        if path == "/api/chats":
+            return self._json(chats.load())
+        if path == "/api/app-update":
+            return self._json(updater.status())
         if path == "/api/uninstall":
             return self._json(engine.uninstall_info())
         if path == "/api/ping":
@@ -148,7 +157,10 @@ class Handler(BaseHTTPRequestHandler):
                 ok = engine.set_engine_dir(chk["path"])
                 return self._json({"ok": ok, "job": ok and engine.status()["installed"], **({} if ok else {"error": "busy"})})
             move = bool(data.get("move"))
-            ok = engine.set_models_dir(chk["path"], move)
+            try:
+                ok = engine.set_models_dir(chk["path"], move)
+            except RuntimeError as e:   # файлы держит чужая Ollama
+                return self._json({"ok": False, "error": str(e)})
             return self._json({"ok": ok, "job": ok and move, **({} if ok else {"error": "busy"})})
         if self.path == "/api/cancel":
             engine.cancel()
@@ -161,9 +173,23 @@ class Handler(BaseHTTPRequestHandler):
             if not engine.DEMO:
                 quit_event.set()
             return self._json({"ok": not engine.DEMO})
-        if self.path == "/api/help":
-            webbrowser.open(DONATE_URL)
+        if self.path in ("/api/help", "/api/contacts"):
+            webbrowser.open(DONATE_URL if self.path == "/api/help" else CONTACT_URL)
             return self._json({"ok": True})
+        if self.path in ("/api/chats/save", "/api/chats/delete"):
+            try:
+                chats.save(data) if self.path.endswith("save") else chats.delete(data.get("id"))
+            except (OSError, ValueError) as e:
+                return self._json({"ok": False, "error": str(e)}, 500 if isinstance(e, OSError) else 400)
+            return self._json({"ok": True})
+        if self.path == "/api/app-update":
+            if data.get("page") or not updater.status()["auto"]:
+                webbrowser.open(updater.PAGE_URL)
+                return self._json({"started": False, "page": True})
+            job = engine.current_job()
+            if job and job["state"] == "running":
+                return self._json({"started": False, "error": "busy"})
+            return self._json({"started": updater.start_apply(quit_event.set)})
         if self.path == "/api/chat":
             return self._chat(data)
         self._send(404, b"not found", "text/plain")
@@ -216,11 +242,20 @@ class Handler(BaseHTTPRequestHandler):
             body = {"model": model, "messages": messages, "stream": True}
             if "think" in caps:
                 body["think"] = bool(data.get("think"))
+            plan = engine.plan_ctx(model, get_hw(), messages, body.get("think", False))
+            body["options"] = {"num_ctx": plan["ctx"]}
+            if plan["over"]:   # Ollama обрезает диалог молча — предупреждаем
+                emit({"warn": plan["over"], "ctx": plan["ctx"], "need": plan["need"]})
+            engine.note_use(model)
             req = urllib.request.Request(engine.BASE + "/api/chat", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=600) as resp:
+            with engine.local_open(req, timeout=600) as resp:
                 for line in resp:
                     chunk(line)
+                    if engine.was_cut(plan, line):
+                        emit({"warn": "last", "ctx": plan["ctx"], "need": max(plan["need"], plan["ctx"] + 1)})
+        except urllib.error.HTTPError as e:
+            emit({"error": engine.chat_error(engine.http_error_text(e))})
         except OSError as e:
             if isinstance(e, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
                 raise
@@ -255,4 +290,5 @@ def start():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     threading.Thread(target=get_hw, daemon=True).start()
     threading.Thread(target=engine.wake, daemon=True).start()
+    updater.start_background()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}/"

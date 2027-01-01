@@ -27,7 +27,9 @@ Nothing to install, no Python needed. Works on Windows 10 and 11.
 - **Sets everything up by itself.** Downloads the Ollama installer with resume, verifies its digital signature, installs silently (no administrator rights), downloads the model with a progress bar. You can choose the folders for Ollama and for models, and move models with one button.
 - **Chat.** Streaming replies, Markdown and code blocks, several chats, a "Think" mode (shows the reasoning), attaching text files and images (for models that understand them), reply speed in tokens per second.
 - **"About the model" panel:** capabilities, size, context length, where the model runs (GPU or CPU), Ollama version.
-- **Updates:** checks for new versions of Ollama and of your models and updates them on request.
+- **Updates:** checks for new versions of Ollama, your models and the app itself and updates them on request; chats and models stay in place.
+- **Copes with a bad connection:** an interrupted download continues on its own, and if a VPN gets in the way, the app explains what to switch.
+- **Long chats and files:** the context length is chosen to fit your memory, and if the text still does not fit, the app warns you.
 - **Clean uninstall:** "Remove everything…" deletes, at your choice, the models, Ollama and the app itself.
 - Every model change (install, switch, delete) asks for your confirmation first.
 - Interface in **Russian and English**, dark and light themes.
@@ -54,7 +56,17 @@ Disk space: the Ollama installer and Ollama itself take about 3 GB, plus the mod
 
 - The chat talks to Ollama on the same computer (`127.0.0.1`); nothing is sent out.
 - The network is used only to download Ollama from ollama.com, models from registry.ollama.ai, and to check for updates (GitHub and the Ollama registry).
-- Settings live in `%APPDATA%\LocalAI`, chats in the app window's local storage; no accounts, no telemetry.
+- If a system proxy is turned on in Windows, model downloads go through it.
+- Settings and chats live in `%APPDATA%\LocalAI`; no accounts, no telemetry.
+- On exit the app stops Ollama if it started it. An Ollama that was already running keeps running.
+
+## The model does not download
+
+The error “resolves to non-public 198.18…” means that your VPN replaces site addresses (TUN mode with fake-ip), and Ollama does not download from such addresses. Turn the VPN off while downloading or switch it to “System proxy” mode, then press “Retry”.
+
+## Moving from version 1.0
+
+Version 1.0 could not update itself, so replace `LocalAI.exe` by hand once. Chats, models and settings are kept; after that the app updates itself.
 
 ## Build from source
 
@@ -63,7 +75,7 @@ Needs Python 3.10+. Stack: Python, [pywebview](https://pywebview.flowrl.com/), a
 ```
 pip install -r requirements.txt
 python app/main.py                       # run from source
-powershell -ExecutionPolicy Bypass -File build.ps1   # dist\LocalAI.exe (PyInstaller, one file)
+powershell -ExecutionPolicy Bypass -File build.ps1   # dist\LocalAI.exe and LocalAI.zip (PyInstaller, one file)
 ```
 
 Debugging the UI in a browser without Ollama: `set LOCALAI_DEMO=1` and `python app/dev.py` (simulated install and chat; port from `LOCALAI_PORT`).
@@ -71,6 +83,8 @@ Debugging the UI in a browser without Ollama: `set LOCALAI_DEMO=1` and `python a
 ## Support the project
 
 If the app is useful to you, you can support the author here: **https://dalink.to/olegche**. It is also the "Support the project" button inside the app.
+
+Questions and bug reports: Telegram, **https://t.me/ZeroCool77** (the "Contacts" button).
 
 ## License
 
