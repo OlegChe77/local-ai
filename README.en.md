@@ -18,19 +18,17 @@ Your own AI chat on your own PC in one click. The app checks your graphics card,
 
 ![Local AI: a chat with a local model, chat list and model stats on the left](docs/screenshots/en/02-chat.png)
 
-**[⬇ Download the latest version (zip)](https://github.com/OlegChe77/local-ai/releases/latest/download/LocalAI.zip)** (`LocalAI.zip`, about 46 MB, a single `LocalAI.exe` inside)
+**[⬇ Download the latest version (zip)](https://github.com/OlegChe77/local-ai/releases/latest/download/LocalAI.zip)** (`LocalAI.zip`, about 50 MB, a single `LocalAI.exe` inside)
 
-Nothing to install, no Python needed. Works on Windows 10 and 11. The current version is **1.1**; the app shows its number next to the name.
+Nothing to install, no Python needed. Works on Windows 10 and 11. The current version is **1.2**; the app shows its number next to the name.
 
-## What's new in 1.1
+## What's new in 1.2
 
-- **Models from Hugging Face:** search, a link or the popular list; the variant for your PC is picked automatically.
-- **Self-update:** the app tells you about a new version and installs it at the click of a button.
-- **Chats are stored in files**, with no limit on their number, and are saved while the reply is still being written.
-- **Bad connections and VPNs:** an interrupted download continues on its own, network errors are explained in plain words.
-- **Long chats:** the context length is chosen to fit your memory, and the app warns you if the text does not fit.
-- **Fixed:** closing the window now ends the app completely instead of leaving it in the background. An Ollama it did not start is left alone.
-- Version number on the main screen, a "Contacts" button.
+- **Questions about your documents:** choose a folder with PDF, DOCX, TXT or MD files and the model answers from them, showing its sources under the reply: the file and the PDF page. Everything runs on your PC.
+- **One-click helpers:** translate, fix a text, summarize, write a letter, explain code.
+- **Certificate error fixed:** on some PCs, for example with an antivirus that inspects HTTPS, downloads and update checks did not work. On such an error the certificate is now also checked by Windows itself; the check is never turned off.
+
+For earlier versions, see the [releases page](../../releases).
 
 ## Features
 
@@ -57,7 +55,9 @@ Nothing to install, no Python needed. Works on Windows 10 and 11. The current ve
 |:--|:--|
 | About the model | "Your computer": hardware, folders, uninstall |
 
-![An answer from documents with sources and page numbers below it](docs/screenshots/en/06-documents.png)
+| ![An answer from documents with sources and page numbers below it](docs/screenshots/en/06-documents.png) | ![Helpers: cards in a new chat](docs/screenshots/en/07-helpers.png) |
+|:--|:--|
+| An answer from documents and its sources | Helpers in a new chat |
 
 ## Questions about documents
 
@@ -99,9 +99,12 @@ These models are published by third parties and are not reviewed by Local AI. Ch
 
 The error “resolves to non-public 198.18…” means that your VPN replaces site addresses (TUN mode with fake-ip), and Ollama does not download from such addresses. Turn the VPN off while downloading or switch it to “System proxy” mode, then press “Retry”.
 
-## Moving from version 1.0
+## Moving from older versions
 
-Version 1.0 could not update itself, so replace `LocalAI.exe` by hand once. Chats, models and settings are kept; after that the app updates itself.
+- **From 1.1:** the app offers the update by itself, click "Update". If it does not (on PCs with the certificate error 1.1 cannot see the update), replace `LocalAI.exe` by hand once.
+- **From 1.0:** that version could not update itself, so replace `LocalAI.exe` by hand once.
+
+Chats, models and settings are kept; after that the app updates itself.
 
 ## Build from source
 
