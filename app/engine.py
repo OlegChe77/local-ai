@@ -1,6 +1,7 @@
 """Движок Ollama: поиск, скачивание/установка, запуск, загрузка моделей. LOCALAI_DEMO=1 — имитация без сети."""
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -380,11 +381,18 @@ def note_use(model):
 def _unload_used():
     """Чужую Ollama не гасим, но свои модели из видеопамяти убираем."""
     for m in _used:
-        try:
-            local_open(urllib.request.Request(BASE + "/api/generate", headers={"Content-Type": "application/json"},
-                                              data=json.dumps({"model": m, "keep_alive": 0}).encode()), timeout=10).read()
-        except Exception:
-            pass
+        unload(m)
+
+
+def unload(model):
+    import catalog
+    path, body = ("/api/embed", {"input": []}) if model == catalog.EMBED["id"] else ("/api/generate", {})
+    try:
+        if loaded(model):
+            local_open(urllib.request.Request(BASE + path, headers={"Content-Type": "application/json"},
+                                              data=json.dumps(dict(body, model=model, keep_alive=0)).encode()), timeout=10).read()
+    except Exception:
+        pass
 
 
 def shutdown(wait=900):
@@ -519,14 +527,22 @@ def _tags():
 def models():
     import catalog
     if DEMO:
-        return [dict(m, caps=catalog.BY_ID.get(m["id"], {}).get("caps", ["text"])) for m in _demo["models"]]
+        return [dict(m, caps=catalog.BY_ID.get(m["id"], {}).get("caps", ["text"])) for m in _demo["models"]
+                if m["id"] != catalog.EMBED["id"]]
     out = []
     for m in _tags():
         # Старые версии Ollama не отдают capabilities в /api/tags — тогда берём из /api/show.
         oc = m.get("capabilities") or show(m["name"], m.get("digest", "")).get("capabilities", [])
+        if m["name"] == catalog.EMBED["id"] or ("embedding" in oc and "completion" not in oc):
+            continue   # модели поиска (эмбеддинги) разговаривать не умеют
         out.append({"id": m["name"], "size": round(m.get("size", 0) / 1024 ** 3, 2),
                     "digest": m.get("digest", ""), "caps": catalog.caps_from_ollama(m["name"], oc)})
     return out
+
+
+def has_model(name):
+    """Любая модель, в том числе скрытая из списка чата (поиск по документам)."""
+    return any(name == m["id"] for m in _demo["models"]) if DEMO else any(name == m["name"] for m in _tags())
 
 
 def show(name, digest=""):
@@ -539,6 +555,31 @@ def show(name, digest=""):
         except Exception:
             return {}
     return _show_cache[key]
+
+
+def post(path, body, job=None, timeout=300):
+    """Запрос к Ollama с ответом целиком. Отмена задачи обрывает и ожидание ответа."""
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
+    try:
+        if not ensure_running(own=bool(job)):
+            raise RuntimeError("engine_not_running")
+        if job:
+            _check(job)
+            job._resp = conn
+        conn.request("POST", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = resp.read()
+    except (OSError, http.client.HTTPException) as e:
+        if job:
+            _check(job)
+        raise RuntimeError(chat_error(str(e) or e.__class__.__name__)) from e
+    finally:
+        if job:
+            job._resp = None
+        conn.close()
+    if resp.status != 200:
+        raise RuntimeError(chat_error(http_error_text(urllib.error.HTTPError(path, resp.status, resp.reason, None, io.BytesIO(data)))))
+    return json.loads(data)
 
 
 def caps(name):
@@ -747,8 +788,10 @@ def delete_model(name):
 
 # ---------- задача установки ----------
 class Job:
-    def __init__(self, steps, model, kind="install", target=None):
-        self.steps, self.model, self.kind = steps, model, kind   # kind: install | update | move | uninstall
+    def __init__(self, steps, model, kind="install", target=None, work=None):
+        self.steps, self.model, self.kind = steps, model, kind   # kind: install | update | move | uninstall | docs
+        self.work = work            # своя работа задачи после скачивания модели (индексация документов)
+        self.info = {}              # подробности для страницы: какой файл обрабатывается
         self.target = target        # новая папка: движка (переустановка) или моделей (перенос); у uninstall — что удалять
         self.step = steps[0] if steps else "done"
         self.phase = ""
@@ -779,7 +822,8 @@ class Job:
     def dump(self):
         return {"steps": self.steps, "step": self.step, "phase": self.phase, "model": self.model, "kind": self.kind,
                 "percent": self.percent, "done": self.done_b, "total": self.total_b,
-                "speed": self.speed, "attempt": self.attempt, "state": self.state, "error": self.error, "target": self.target}
+                "speed": self.speed, "attempt": self.attempt, "state": self.state, "error": self.error, "target": self.target,
+                "info": self.info}
 
 
 class Cancelled(Exception):
@@ -825,7 +869,8 @@ def _abort(resp):
     """Прервать чтение из другого потока. close() здесь ждал бы конца текущего чтения (у pull — минутами),
     поэтому закрываем сам сокет."""
     try:
-        socket.close(resp.fp.raw._sock.detach())   # shutdown() на Windows ждущий select не будит
+        sock = resp.sock if isinstance(resp, http.client.HTTPConnection) else resp.fp.raw._sock
+        socket.close(sock.detach())   # shutdown() на Windows ждущий select не будит
     except Exception:
         pass
 
@@ -910,6 +955,9 @@ def _run(job):
             if not ensure_running(own=True):
                 raise RuntimeError("engine_not_running")
             _with_retries(job, lambda: _pull(job))
+        _check(job)
+        if job.work:
+            job.work(job)
         job.state, job.step, job.percent = "done", "done", 100.0
     except Cancelled:
         job.state = "cancelled"
@@ -1125,7 +1173,8 @@ def _download(job, part):
 def _pull(job):
     job.phase = "download"
     if DEMO:
-        size = next((m for m in __import__("catalog").MODELS if m["id"] == job.model), {"size": 2})["size"]
+        import catalog
+        size = next((m for m in catalog.MODELS + [catalog.EMBED] if m["id"] == job.model), {"size": 2})["size"]
         total = int(size * 1024 ** 3)
         for i in range(1, 51):
             _check(job)

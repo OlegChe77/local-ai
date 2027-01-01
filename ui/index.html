@@ -79,12 +79,15 @@
       <div id="chatList" class="chat-list"></div>
       <div class="side-stats" id="sideStats"></div>
       <button class="btn wide side-btn" id="pickModelBtn"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span data-i18n="pickModel"></span></button>
+      <button class="btn wide side-btn" id="docsBtn"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span data-i18n="docs"></span><small id="docsBtnPct"></small></button>
       <button class="btn wide side-btn" id="pcBtn"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span data-i18n="yourPc"></span></button>
     </aside>
     <div class="conv">
       <div id="messages" class="messages"></div>
       <form id="composer" class="composer">
+        <div class="help-row" id="helpRow" hidden></div>
         <div class="comp-box">
+          <div class="mode-bar" id="modeBar" hidden></div>
           <div class="attach-list" id="attachList" hidden></div>
           <textarea id="input" rows="1"></textarea>
           <div class="comp-bar">
@@ -122,6 +125,12 @@
       <div id="pcPaths"></div>
       <p class="muted small" id="pcVersion"></p>
       <div class="row"><button class="btn sm" id="pcRecheck"></button><span style="flex:1"></span><button class="btn sm danger-fill" id="pcUninstall" data-i18n="uninstallBtn"></button></div></div>
+  </div>
+</div>
+<div class="overlay" id="docsModal" hidden>
+  <div class="modal wide-modal docs-modal">
+    <div class="modal-head"><h2 data-i18n="docs"></h2><button class="icon-btn" id="docsClose" aria-label="Close">✕</button></div>
+    <div id="docsBody" class="modal-body"></div>
   </div>
 </div>
 <div class="overlay" id="confirmModal" hidden>

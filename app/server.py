@@ -4,6 +4,7 @@ import mimetypes
 import os
 import secrets
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -15,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import catalog
 import chats
+import docs
 import engine
 import hw
 import updater
@@ -24,6 +26,16 @@ CONTACT_URL = "https://t.me/ZeroCool77"
 UI_DIR = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ui")
 TOKEN = secrets.token_urlsafe(24)
 
+DEMO_HELPERS = {   # имитация ответов помощников: (ru, en)
+    "translate": ("Good morning, colleagues! *(демо: перевод имитирован)*", "Доброе утро, коллеги! *(demo: simulated translation)*"),
+    "fix": ("Здравствуйте, я хотел бы узнать, когда будет готов заказ.\n\n**Исправлено:**\n- запятые и опечатки *(демо: ответ имитирован)*",
+            "Hello, I would like to know when the order will be ready.\n\n**Corrected:**\n- commas and typos *(demo: simulated reply)*"),
+    "summary": ("Коротко о главном *(демо: ответ имитирован)*:\n- срок — до 20 октября\n- стоимость — 184 000 ₽",
+                "In short *(demo: simulated reply)*:\n- deadline: October 20\n- cost: 184,000 ₽"),
+    "letter": ("**Тема:** Просьба о тишине после 22:00\n\nЗдравствуйте!\n\nПожалуйста, не шумите после 22:00. Спасибо за понимание!\n\n[Ваше имя] *(демо)*",
+               "**Subject:** Quiet hours after 10 pm\n\nHello,\n\nPlease keep the noise down after 10 pm. Thank you!\n\n[Your name] *(demo)*"),
+    "code": ("Код выводит приветствие на экран *(демо: ответ имитирован)*:\n\n```python\nprint('hello')\n```",
+             "The code prints a greeting *(demo: simulated reply)*:\n\n```python\nprint('hello')\n```")}
 _hw_cache = {}
 _updates = {"t": 0.0, "data": None}
 UPDATES_TTL = 3600
@@ -112,6 +124,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(engine.current_job())
         if path == "/api/chats":
             return self._json(chats.load())
+        if path == "/api/docs":
+            try:
+                return self._json(docs.status("check" in query))
+            except (OSError, sqlite3.Error) as e:
+                return self._json({"error": f"docs_db:{e}"}, 500)
         if path == "/api/app-update":
             return self._json(updater.status())
         if path == "/api/uninstall":
@@ -182,6 +199,8 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError) as e:
                 return self._json({"ok": False, "error": str(e)}, 500 if isinstance(e, OSError) else 400)
             return self._json({"ok": True})
+        if self.path.startswith("/api/docs/"):
+            return self._docs(self.path[len("/api/docs/"):], data)
         if self.path == "/api/app-update":
             if data.get("page") or not updater.status()["auto"]:
                 webbrowser.open(updater.PAGE_URL)
@@ -192,6 +211,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"started": updater.start_apply(quit_event.set)})
         if self.path == "/api/chat":
             return self._chat(data)
+        self._send(404, b"not found", "text/plain")
+
+    def _docs(self, action, data):
+        try:
+            if action == "index":
+                path = docs.check_dir(data.get("path"))
+                if not path:
+                    return self._json({"error": "docs_folder"})
+                return self._json({"ok": True, "path": path} if data.get("check") else
+                                  {"started": docs.start(path)})
+            job = engine.current_job()
+            if action == "delete":
+                if job and job["state"] == "running" and job["kind"] == "docs":
+                    return self._json({"error": "busy"})
+                docs.delete(bool(data.get("model")))
+                return self._json({"ok": True})
+            if action == "open":
+                err = docs.open_file(data.get("path"))
+                return self._json({"error": err} if err else {"ok": True})
+        except (OSError, sqlite3.Error) as e:
+            return self._json({"error": f"docs_db:{e}"})
         self._send(404, b"not found", "text/plain")
 
     def _chat(self, data):
@@ -219,26 +259,37 @@ class Handler(BaseHTTPRequestHandler):
     def _chat_stream(self, data, model, chunk, emit):
         try:
             if engine.DEMO:
-                emit({"status": "loading"})
+                emit({"status": "search" if data.get("docs") else "loading"})
                 time.sleep(1.5)
                 if data.get("think"):
                     for w in "Пользователь спрашивает… Подумаю, как ответить коротко. / Thinking it over…".split(" "):
                         emit({"message": {"content": "", "thinking": w + " "}})
                         time.sleep(0.12)
-                text = "Это демо-режим: ответ имитирован. / Demo mode: this reply is simulated. **Markdown** works:\n\n```python\nprint('hello')\n```"
+                sources, text = docs.demo_reply(data.get("query")) if data.get("docs") else (None, "")
+                if sources:
+                    emit({"sources": sources})
+                if data.get("helper"):
+                    text = DEMO_HELPERS.get(data["helper"], ("", ""))[data.get("lang") == "en"]
+                text = text or "Это демо-режим: ответ имитирован. / Demo mode: this reply is simulated. **Markdown** works:\n\n```python\nprint('hello')\n```"
                 for i in range(0, len(text), 4):
                     emit({"message": {"content": text[i:i + 4]}})
                     time.sleep(0.03)
                 return emit({"done": True, "eval_count": len(text) // 4, "eval_duration": int(len(text) / 4 * 0.03e9)})
             # Первый вопрос после запуска ждёт загрузки модели в память (иногда десятки секунд) — сообщаем сразу.
-            if not engine.loaded(model):
-                emit({"status": "loading"})
+            # При вопросе по документам сначала идёт поиск, а «загрузка» — после него.
+            ask_docs = bool(data.get("docs") and data.get("messages"))
+            if ask_docs or not engine.loaded(model):
+                emit({"status": "search" if ask_docs else "loading"})
             if not engine.ensure_running():
                 return emit({"error": "engine_not_running"})
             caps = engine.caps(model)
             messages = data.get("messages", [])
             if "vision" not in caps:
                 messages = [{k: v for k, v in m.items() if k != "images"} for m in messages]
+            if ask_docs:
+                engine.note_use(docs.EMBED)   # до загрузки: из чужой Ollama убираем только то, что загрузили сами
+                messages, sources = docs.prepare(messages, data.get("query"), model, get_hw(), "think" in caps and bool(data.get("think")))
+                emit({"sources": sources, "status": "" if engine.loaded(model) else "loading"})
             body = {"model": model, "messages": messages, "stream": True}
             if "think" in caps:
                 body["think"] = bool(data.get("think"))

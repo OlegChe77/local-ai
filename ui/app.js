@@ -23,6 +23,7 @@ const S = {
   stat: null, statFor: null, speed: store.get('speed', {}), pcBusy: false,
   pathEdit: null, pathErr: '', pathBusy: false,
   app: null, appLater: '',
+  docs: null, docsOn: store.get('docsOn', false), docsErr: '', docsEdit: false, docJob: null, docPoll: null, helper: null,
 };
 
 const t = (k, v = {}) => (I18N[S.lang][k] ?? I18N.ru[k] ?? k).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? '');
@@ -47,6 +48,11 @@ const ICON = {
   tools: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/>',
   image_gen: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 16l5-5 4 4 3-3 6 6"/><circle cx="8.5" cy="8.5" r="1.5"/>',
   video_gen: '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>',
+  translate: '<path d="M3 5h10M8 3v2M11 5c-1 4-4 7-8 9M5 9c1 2 3 4 6 5M12 21l4.500-10L21 21M13.500 18h6"/>',
+  fix: '<path d="M4 20l1-4L16 5l3 3L8 19zM14 7l3 3"/>',
+  summary: '<path d="M4 5h16M4 10h16M4 15h9"/><path d="M15 18l2 2 4-4"/>',
+  letter: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
 };
 const icon = (k, size = 14) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
@@ -64,8 +70,7 @@ function applyLang() {
   $('#helpBtn').title = t('helpTip');
   $('#contactBtn').title = t('contactTip');
   $('#themeBtn').title = t('theme');
-  $('#input').placeholder = t('placeholder');
-  renderAppUpdate(); render();
+  renderMode(); renderAppUpdate(); render();
 }
 function applyTheme() { document.documentElement.dataset.theme = S.theme; }
 function show(view) {
@@ -81,6 +86,7 @@ function render() {
   if (!$('#modelsModal').hidden) renderModels();
   if (!$('#aboutModal').hidden) renderAbout();
   if (!$('#pcModal').hidden) renderPc();
+  if (!$('#docsModal').hidden) renderDocs();
 }
 
 /* ---------- подтверждение ---------- */
@@ -178,6 +184,7 @@ async function applyPath(kind, path) {
       if (r === null) return;
       move = r;
     }
+    if (!(await stopDocsJob())) return;
     if (S.streaming) S.streaming.abort();
     const r = await (await api('/api/paths', { kind, path: chk.path, move })).json();
     if (!r.ok) throw new Error(r.error);
@@ -211,6 +218,7 @@ function renderWelcome() {
 }
 
 async function startInstall(id) {
+  if (!(await stopDocsJob())) return;
   S.jobTried = id;
   const r = await (await api('/api/setup', { model: id })).json();
   if (r.error) return;
@@ -425,6 +433,7 @@ async function updateModel(id) {
   startUpdate(id);
 }
 async function startUpdate(model) {
+  if (!(await stopDocsJob())) return;
   if (S.streaming) S.streaming.abort();
   $('#aboutModal').hidden = true;
   const r = await (await api('/api/update', model ? { model } : {})).json();
@@ -506,6 +515,146 @@ function renderSideStats() {
     <span>Ollama</span><b>${esc(i?.version || '—')}</b>`;
 }
 
+/* ---------- вопросы по документам ---------- */
+const docsReady = () => S.docs?.files > 0;
+const docsActive = () => S.docsOn && docsReady() && !S.helper;   // помощник работает с присланным текстом, а не с папкой
+const docsBusy = () => S.docJob?.state === 'running';
+async function loadDocs(check) {
+  try {
+    const d = await getJSON('/api/docs' + (check ? '?check' : ''));
+    if (d.error) S.docsErr = d.error; else S.docs = d;
+  } catch { /* программа закрывается */ }
+  if (S.view === 'chat') { renderTools(capsOf(S.model)); renderMode(); }
+  renderDocs();
+}
+function openDocs() { S.docsErr = ''; S.docsEdit = false; $('#docsModal').hidden = false; renderDocs(); loadDocs(true); }
+function renderDocs() {
+  const j = docsBusy() ? S.docJob : null;
+  $('#docsBtnPct').textContent = j ? `${Math.round(j.percent)}%` : '';
+  if ($('#docsModal').hidden) return;
+  const d = S.docs, body = $('#docsBody');
+  if (!d) { body.innerHTML = S.docsErr ? errHTML(S.docsErr) : `<p class="muted">${t('loading')}</p>`; return; }
+  const intro = `<p>${t('docsIntro')}</p><p class="small">${t('docsPrivate')}</p>`;
+  const err = S.docsErr ? errHTML(S.docsErr) : '';
+  if (j) {
+    const dl = j.step === 'model', counted = dl ? j.phase === 'download' && j.total : j.phase === 'index' && j.total;
+    const line = dl ? `${t('ph_' + (j.phase || 'start'), { n: j.attempt })}${counted ? ` — ${fmtB(j.done)} / ${fmtB(j.total)}${fmtSpeed(j.speed)}` : ''}`
+      : j.phase === 'scan' || !j.info.n ? t('docsScan') : t('docsFile', { i: fmtNum(j.info.i), n: fmtNum(j.info.n), name: j.info.file });
+    body.innerHTML = `${intro}<div class="docs-folder">${icon('folder', 18)}<code>${esc(j.target)}</code></div>
+      <div class="step"><div class="step-head"><span>${t(dl ? 'docsModelStep' : 'docsIndexStep')}</span><small>${counted ? Math.round(j.percent) + '%' : ''}</small></div>
+      <div class="bar ${counted ? '' : 'busy'}"><i style="width:${counted ? j.percent : 100}%"></i></div><small class="muted">${esc(line)}</small></div>
+      <div class="row"><button class="btn" id="docsCancel">${t('cancel')}</button></div><p class="small">${t('docsBg')}</p>`;
+    $('#docsCancel').onclick = () => api('/api/cancel', {});
+    return;
+  }
+  // Путь вводят только в браузере (демо, запасной режим); в окне программы — системный выбор папки.
+  const edit = S.docsEdit ? `<div class="prow"><input class="pinput" id="docsPath" value="${esc(d.folder)}" placeholder="D:\\…" spellcheck="false">
+    <button class="btn sm primary" id="docsOk">OK</button><button class="btn sm" id="docsNo">${t('cancel')}</button></div>` : '';
+  if (!d.folder) {
+    body.innerHTML = `${intro}${err}${edit || `<div class="row"><button class="btn primary" id="docsPick">${t('docsPick')}</button></div>`}`;
+  } else {
+    const when = d.updated ? new Date(d.updated * 1000).toLocaleString(S.lang === 'ru' ? 'ru-RU' : 'en-GB', { dateStyle: 'medium', timeStyle: 'short' }) : '';
+    const state = d.missing ? `<p class="err small">${t('err_docs_folder')}</p>` : !d.embed.installed ? `<p class="warnt small">${t('err_docs_no_model')}</p>`
+      : !d.updated ? `<p class="warnt small">${t('docsPartial')}</p>` : d.changes ? `<p class="warnt small">${t('docsChanges', { n: fmtNum(d.changes) })}</p>` : '';
+    const skips = d.skipped.length ? `<details class="skips"><summary>${t('docsSkipped', { n: fmtNum(d.skipped.length) })}</summary><ul>${d.skipped.map((s) => `<li>${esc(s.name)}<small>${t('skip_' + s.reason)}</small></li>`).join('')}</ul></details>` : '';
+    body.innerHTML = `${intro}<div class="docs-folder">${icon('folder', 18)}<code>${esc(d.folder)}</code></div>
+      <div class="kv"><span>${t('docsFiles')}</span><b>${fmtNum(d.files)}</b><span>${t('docsChunks')}</span><b>${fmtNum(d.chunks)}</b>${when ? `<span>${t('docsWhen')}</span><b>${when}</b>` : ''}</div>
+      ${!d.files && d.updated ? `<p class="warnt small">${t('docsNone')}</p>` : ''}${state}${err}${skips}${edit}
+      <div class="row"><button class="btn ${d.changes || !d.updated || !d.embed.installed ? 'primary' : ''} sm" id="docsRefresh" ${d.missing ? 'disabled' : ''}>${t('docsRefresh')}</button>
+        <button class="btn sm" id="docsPick">${t('docsOther')}</button><span style="flex:1"></span><button class="btn sm danger" id="docsDelete">${t('docsDelete')}</button></div>`;
+    $('#docsRefresh').onclick = () => indexDocs(d.folder);
+    $('#docsDelete').onclick = deleteDocs;
+  }
+  if ($('#docsPick')) $('#docsPick').onclick = pickDocs;
+  if (!S.docsEdit) return;
+  const inp = $('#docsPath'), no = () => { S.docsEdit = false; S.docsErr = ''; renderDocs(); };
+  inp.focus();
+  $('#docsOk').onclick = () => indexDocs(inp.value); $('#docsNo').onclick = no;
+  inp.onkeydown = (e) => { if (e.key === 'Enter') indexDocs(inp.value); if (e.key === 'Escape') no(); };
+}
+async function pickDocs() {
+  S.docsErr = '';
+  if (!window.pywebview?.api?.pick_folder) { S.docsEdit = true; return renderDocs(); }
+  const p = await window.pywebview.api.pick_folder(S.docs?.folder || '');
+  if (p) indexDocs(p);
+}
+async function indexDocs(path) {
+  S.docsErr = '';
+  const chk = await (await api('/api/docs/index', { path, check: true })).json();
+  if (chk.error) { S.docsErr = chk.error; return renderDocs(); }
+  const d = S.docs;
+  if (d.folder && d.folder !== chk.path && d.files
+    && !(await confirmDlg(t('docsOtherTitle'), t('docsOtherText', { old: d.folder, path: chk.path })))) return;
+  if (!d.embed.installed && !(await confirmDlg(t('docsModelTitle'), t('docsModelText', { sel: d.embed.title, size: fmtGB(d.embed.size) }), { yes: t('docsModelYes'), no: t('cancel') }))) return;
+  const r = await (await api('/api/docs/index', { path: chk.path })).json();
+  if (!r.started) { S.docsErr = r.error || 'busy'; return renderDocs(); }
+  S.docsEdit = false; watchDocs();
+}
+function watchDocs() {
+  clearInterval(S.docPoll);
+  const tick = async () => {
+    const j = await getJSON('/api/job').catch(() => null);
+    if (!j || j.kind !== 'docs') { S.docJob = null; clearInterval(S.docPoll); return loadDocs(); }
+    S.docJob = j;
+    if (j.state === 'running') return renderDocs();
+    clearInterval(S.docPoll);
+    if (S.docPoll === null) return;
+    S.docPoll = null;
+    S.docsErr = j.state === 'error' ? j.error : j.state === 'cancelled' ? 'docs_cancelled' : '';
+    if (j.state === 'done') { S.docsOn = true; store.set('docsOn', true); }
+    await loadDocs(true);
+  };
+  S.docPoll = setInterval(tick, 500); tick();
+}
+// Установка, обновление и перенос не идут одновременно с индексацией: предлагаем её остановить (сделанное сохранится).
+async function stopDocsJob() {
+  if (!docsBusy()) return true;
+  if (!(await confirmDlg(t('docsStopTitle'), t('docsStopText'), { yes: t('docsStopYes'), no: t('cancel') }))) return false;
+  await api('/api/cancel', {});
+  for (let i = 0; i < 100 && docsBusy(); i++) await new Promise((r) => { setTimeout(r, 200); });
+  return true;
+}
+async function deleteDocs() {
+  const d = S.docs;
+  const extra = d.embed.installed ? `<div class="uchecks"><label><input type="checkbox" id="docsDelModel"><span><b>${t('docsDelModel')}</b><small>${t('docsDelModelInfo', { sel: esc(d.embed.title), size: fmtGB(d.embed.size) })}</small></span></label></div>` : '';
+  if (!(await confirmDlg(t('docsDelTitle'), t('docsDelText'), { extra, yes: t('remove'), no: t('cancel'), danger: true }))) return;
+  const r = await (await api('/api/docs/delete', { model: !!$('#docsDelModel')?.checked })).json();
+  S.docsErr = r.error || '';
+  if (!r.error) { S.docsOn = false; store.set('docsOn', false); }
+  loadDocs();
+}
+async function openSource(path) {
+  const r = await (await api('/api/docs/open', { path })).json().catch(() => ({ error: 'docs_gone' }));
+  renderAttach(!r.error ? '' : r.error === 'demo' ? t('docsDemoOpen') : errText(r.error));
+}
+// Источники под ответом: если модель поставила номера — только они, иначе всё, что она получила.
+function sourcesHTML(m) {
+  if (!m.sources) return '';
+  if (!m.sources.length) return `<div class="sources">${t('docsNothing')}</div>`;
+  const used = new Set();
+  for (const x of (m.content || '').matchAll(/[[【]([\d\s,;]+)[\]】]/g)) x[1].split(/[\s,;]+/).forEach((n) => used.add(+n));
+  const cited = m.sources.filter((s) => used.has(s.n));
+  return `<div class="sources">${t(cited.length ? 'docsSources' : 'docsLooked')} ${(cited.length ? cited : m.sources).map((s) => `<button type="button" class="source" data-src="${esc(s.path)}" title="${esc(t('docsOpen', { path: s.path }))}"><i>${s.n}</i><span>${esc(s.name)}</span>${s.page ? `<small>${t('docsPage', { n: s.page })}</small>` : ''}</button>`).join('')}</div>`;
+}
+
+/* ---------- помощники ---------- */
+const HELPERS = [['translate', 'translate'], ['fix', 'fix'], ['summary', 'summary'], ['letter', 'letter'], ['code', 'code']];
+// Строка кнопок у поля ввода — в начатом чате; в пустом вместо неё карточки посередине.
+function renderMode() {
+  const h = S.helper, c = curChat(), row = $('#helpRow'), bar = $('#modeBar');
+  $('#input').placeholder = t(h ? 'hp_' + h : docsActive() ? 'docsPlaceholder' : 'placeholder');
+  row.hidden = !c?.messages.length;
+  row.innerHTML = HELPERS.map(([k, ic]) => `<button type="button" class="${h === k ? 'on' : ''}" data-helper="${k}" aria-pressed="${h === k}" title="${esc(t('hd_' + k))}">${icon(ic, 14)}${t('h_' + k)}</button>`).join('');
+  bar.hidden = !h;
+  bar.innerHTML = h ? `<b>${icon(h, 14)}${t('h_' + h)}</b><button type="button" data-helper="${h}" title="${t('removeImg')}" aria-label="${t('removeImg')}">✕</button>` : '';
+}
+function toggleHelper(k) {
+  S.helper = S.helper === k ? null : k;
+  renderMode(); renderTools(capsOf(S.model));
+  if (!curChat()?.messages.length) renderMessages();
+  $('#input').focus();
+}
+
 /* ---------- картинки ---------- */
 // Уменьшаем до 1024 px по длинной стороне: моделям больше не нужно, а история хранится в localStorage.
 function shrink(file, max = 1024) {
@@ -553,6 +702,10 @@ async function addFiles(files) {
 }
 // Содержимое файлов уходит модели перед текстом сообщения; в пузыре — только чипы с именами.
 const withFiles = (m) => {
+  const text = plainText(m), ask = m.helper && I18N[m.helperLang]?.['hi_' + m.helper];
+  return ask ? `${ask}\n\n${text}` : text;   // задание помощника — перед текстом пользователя
+};
+const plainText = (m) => {
   const fs = (m.files || []).filter((f) => f.text != null);
   return fs.length ? fs.map((f) => `<file name="${f.name}">\n${f.text}\n</file>`).join('\n\n') + (m.content ? `\n\n${m.content}` : '') : m.content;
 };
@@ -572,12 +725,12 @@ function renderAttach(err) {
 const canSee = () => capsOf(S.model).includes('vision');
 function renderTools(caps) {
   const tools = [['files', caps.includes('text'), 'file'], ['image', caps.includes('vision'), 'image_gen'],
-    ['video', false, 'video_gen'], ['think', caps.includes('think'), 'think']];
+    ['video', false, 'video_gen'], ['think', caps.includes('think'), 'think'], ['docs', true, 'folder']];
   $('#compTools').innerHTML = tools.map(([k, ok, ic]) => {
-    const on = k === 'think' && ok && S.think;
-    const tip = !ok ? t('toolNo_' + k) : k === 'think' ? t(on ? 'tool_thinkOn' : 'tool_thinkOff') : t('tool_' + k, { max: FILE_MAX_KB });
+    const on = k === 'docs' ? docsActive() : k === 'think' && ok && S.think;
+    const tip = k === 'docs' ? t(!docsReady() ? 'tool_docsSetup' : on ? 'tool_docsOn' : 'tool_docsOff') : !ok ? t('toolNo_' + k) : k === 'think' ? t(on ? 'tool_thinkOn' : 'tool_thinkOff') : t('tool_' + k, { max: FILE_MAX_KB });
     return `<button type="button" class="tool ${ok ? '' : 'off'} ${on ? 'on' : ''}" data-tool="${k}" aria-disabled="${!ok}"
-      ${k === 'think' && ok ? `aria-pressed="${on}"` : ''} title="${esc(tip)}">${icon(ic, 16)}<span>${t('toolL_' + k)}</span></button>`;
+      ${(k === 'think' && ok) || k === 'docs' ? `aria-pressed="${on}"` : ''} title="${esc(tip)}">${icon(ic, 16)}<span>${t('toolL_' + k)}</span></button>`;
   }).join('');
 }
 
@@ -637,7 +790,7 @@ function renderChat() {
   renderChip();
   if (S.statFor !== S.model) loadStats();
   renderSideStats();
-  renderTools(caps);
+  renderTools(caps); renderMode();
   if (!caps.includes('vision') && S.pending.length) { S.pending = []; renderAttach(); }
   $('#chatList').innerHTML = S.chats.map((c) => `<div class="chat-item ${c.id === S.chat ? 'on' : ''}" data-id="${c.id}">
     <span>${esc(c.title)}</span><button title="${t('deleteChat')}" data-del="${c.id}">✕</button></div>`).join('');
@@ -660,8 +813,9 @@ function renderMessages() {
   const c = curChat(), box = $('#messages');
   if (!c.messages.length) {
     box.innerHTML = `<div class="empty"><h2>${t('emptyTitle')}</h2><p>${t('emptyText')}</p>
+      <div class="helpers">${HELPERS.map(([k, ic]) => `<button type="button" class="helper ${S.helper === k ? 'on' : ''}" data-helper="${k}">${icon(ic, 18)}<span><b>${t('h_' + k)}</b><small>${t('hd_' + k)}</small></span></button>`).join('')}</div>
       <div class="sugg">${['s1', 's2', 's3'].map((k) => `<button data-s="${k}">${t(k)}</button>`).join('')}</div></div>`;
-    box.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => send(t(b.dataset.s)); });
+    box.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => { S.helper = null; send(t(b.dataset.s), true); }; });
     return;
   }
   box.innerHTML = c.messages.map((m, i) => msgHTML(m, i === c.messages.length - 1 && S.streaming, i >= popFrom)).join('');
@@ -673,7 +827,7 @@ function msgHTML(m, live, pop) {
     const imgs = m.images?.length ? `<div class="imgs">${m.images.map((b) => `<img src="data:image/jpeg;base64,${b}" alt="">`).join('')}</div>`
       : m.imagesDropped ? `<div class="small" style="opacity:.8">[${t('imageMsg')}]</div>` : '';
     const files = m.files?.length ? `<div class="fchips">${m.files.map((f) => fileChip(f)).join('')}</div>` : '';
-    return `<div class="msg user${cls}"><div class="bubble">${imgs}${files}${esc(m.content).replace(/\n/g, '<br>')}</div></div>`;
+    return `<div class="msg user${cls}"><div class="bubble">${imgs}${m.helper ? `<div class="fchips"><span class="fchip">${icon(m.helper, 14)}${t('h_' + m.helper)}</span></div>` : ''}${files}${esc(m.content).replace(/\n/g, '<br>')}</div></div>`;
   }
   return `<div class="msg ai${cls}"><div class="avatar">AI</div><div class="bubble"${bubblePh(m, live)}>${bubbleInner(m, live)}</div></div>`;
 }
@@ -684,8 +838,8 @@ function bubbleInner(m, live) {
   const thinkingNow = live && !m.content && !m.error;
   const think = m.thinking ? `<details class="think" ${thinkingNow ? 'open' : ''}><summary>${thinkingNow ? `<span class="dots">${t('thinkingNow')}</span>` : t('thinking')}</summary>${esc(m.thinking).replace(/\n/g, '<br>')}</details>` : '';
   // До первого токена пузырь пуст — показываем, что происходит (загрузка модели в память может идти долго).
-  const wait = thinkingNow && !m.thinking ? `<div class="typing"><span class="spin"></span><span class="dots">${t(m.status === 'loading' ? 'loadingModel' : 'waitReply')}</span></div>` : '';
-  return `${think}${wait}<div class="md ${live && !wait ? 'cursor' : ''}">${md(m.content)}${m.error ? errHTML(m.error) : ''}</div>${noteHTML(m, live)}`;
+  const wait = thinkingNow && !m.thinking ? `<div class="typing"><span class="spin"></span><span class="dots">${t(m.status === 'loading' ? 'loadingModel' : m.status === 'search' ? 'docsSearching' : 'waitReply')}</span></div>` : '';
+  return `${think}${wait}<div class="md ${live && !wait ? 'cursor' : ''}">${md(m.content)}${m.error ? errHTML(m.error) : ''}</div>${live || m.error ? '' : sourcesHTML(m)}${noteHTML(m, live)}`;
 }
 
 // Пояснения под ответом: диалог не поместился в контекст, ответ оборвался.
@@ -728,17 +882,19 @@ function md(src) {
   }).join('');
 }
 
-async function send(text) {
+// plain — готовый вопрос из пустого чата: он не про документы.
+async function send(text, plain) {
   const c = curChat();
   text = (text || '').trim();
   const images = S.pending, files = S.pendingFiles;
   if ((!text && !images.length && !files.length) || S.streaming) return;
-  const msg = { role: 'user', content: text };
+  const msg = { role: 'user', content: text }, askDocs = !plain && !!text && docsActive();
+  if (S.helper) { msg.helper = S.helper; msg.helperLang = S.lang; }
   if (images.length) msg.images = images;
   if (files.length) msg.files = files;
   c.messages.push(msg);
-  if (c.messages.length === 1) c.title = (text || files[0]?.name || t('imageMsg')).slice(0, 40);
-  S.pending = []; S.pendingFiles = []; renderAttach();
+  if (c.messages.length === 1) c.title = ((msg.helper ? t('h_' + msg.helper) + ': ' : '') + (text || files[0]?.name || t('imageMsg'))).slice(0, 40);
+  S.helper = null; S.pending = []; S.pendingFiles = []; renderAttach();
   const reply = { role: 'assistant', content: '', thinking: '' };
   c.messages.push(reply);
   const ctrl = new AbortController(), model = S.model;
@@ -760,7 +916,7 @@ async function send(text) {
     }
     if (near) box.scrollTop = box.scrollHeight; };
   try {
-    const resp = await api('/api/chat', { model, messages: history, think: S.think }, ctrl.signal);
+    const resp = await api('/api/chat', { model, messages: history, think: S.think, ...(askDocs ? { docs: true, query: text } : {}), ...(msg.helper ? { helper: msg.helper, lang: S.lang } : {}) }, ctrl.signal);
     const reader = resp.body.getReader(), dec = new TextDecoder();
     let buf = '';
     for (;;) {
@@ -775,7 +931,8 @@ async function send(text) {
         if (o.error) reply.error = errText(o.error) !== o.error ? o.error : `${t('chatError')}: ${o.error}`;
         if (o.warn) reply.warn = { kind: o.warn, ctx: o.ctx, need: o.need };
         if (o.done_reason === 'length') finish = 'length';
-        if (o.status) reply.status = o.status;
+        if (o.status !== undefined) reply.status = o.status;
+        if (o.sources) reply.sources = o.sources;
         const mm = o.message || {};
         if (mm.content) reply.content += mm.content;
         if (mm.thinking) reply.thinking += mm.thinking;
@@ -815,12 +972,18 @@ $('#compTools').onclick = (e) => {
   const k = b.dataset.tool;
   if (k === 'files') $('#docInput').click();
   if (k === 'image') $('#fileInput').click();
+  if (k === 'docs') {
+    if (!docsReady()) return openDocs();
+    S.docsOn = !docsActive(); S.helper = null; store.set('docsOn', S.docsOn); renderChat(); $('#input').focus();
+  }
   if (k === 'think') { S.think = !S.think; store.set('think', S.think); renderTools(capsOf(S.model)); }
 };
 $('#docInput').accept = TEXT_EXTS.map((x) => '.' + x).join(',');
 $('#docInput').onchange = (e) => { addFiles([...e.target.files]); e.target.value = ''; };
 $('#newChatBtn').onclick = () => { if (!S.streaming) { newChat(); renderChat(); } };
+document.addEventListener('click', (e) => { const b = e.target.closest('[data-helper]'); if (b) toggleHelper(b.dataset.helper); });
 $('#messages').addEventListener('click', (e) => {
+  const src = e.target.closest('[data-src]'); if (src) { openSource(src.dataset.src); return; }
   const b = e.target.closest('.copy'); if (!b) return;
   navigator.clipboard?.writeText(b.parentElement.querySelector('code').textContent);
   b.textContent = t('copied'); setTimeout(() => { b.textContent = t('copy'); }, 1200);
@@ -847,6 +1010,9 @@ $('.comp-box').addEventListener('drop', (e) => {
 });
 $('#pickModelBtn').onclick = openModels;
 $('#pcBtn').onclick = openPc;
+$('#docsBtn').onclick = openDocs;
+$('#docsClose').onclick = () => { $('#docsModal').hidden = true; };
+$('#docsModal').onclick = (e) => { if (e.target.id === 'docsModal') $('#docsModal').hidden = true; };
 $('#pcRecheck').onclick = recheckPc;
 $('#pcUninstall').onclick = uninstallAll;
 $('#sideStats').onclick = openAbout;
@@ -894,9 +1060,10 @@ async function boot() {
   S.st = await getJSON('/api/state');
   $('#demoBadge').hidden = !S.st.demo;
   await loadChats();
-  pollApp();
+  pollApp(); loadDocs();
   const job = await getJSON('/api/job');
-  if (job && job.state === 'running') { S.job = job; return watchJob(); }
+  if (job && job.state === 'running' && job.kind === 'docs') watchDocs();
+  else if (job && job.state === 'running') { S.job = job; return watchJob(); }
   if (installedIds().length) { ensureModel(); show('chat'); } else show('welcome');
   render();
   if (installedIds().length) checkUpdates(false);

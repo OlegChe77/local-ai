@@ -16,7 +16,7 @@ Your own AI chat on your own PC in one click. The app checks your graphics card,
 
 ![Local AI: a chat with a local model, chat list and model stats on the left](docs/screenshots/en/02-chat.png)
 
-**[⬇ Download the latest version (zip)](https://github.com/OlegChe77/local-ai/releases/latest/download/LocalAI.zip)** (`LocalAI.zip`, about 41 MB, a single `LocalAI.exe` inside)
+**[⬇ Download the latest version (zip)](https://github.com/OlegChe77/local-ai/releases/latest/download/LocalAI.zip)** (`LocalAI.zip`, about 46 MB, a single `LocalAI.exe` inside)
 
 Nothing to install, no Python needed. Works on Windows 10 and 11.
 
@@ -26,6 +26,8 @@ Nothing to install, no Python needed. Works on Windows 10 and 11.
 - **A catalog of 34 models:** Qwen3, Gemma 3 and 3n, Llama 3.1 and 3.2, Mistral, Phi-4, DeepSeek-R1, Qwen2.5-Coder, Qwen2.5-VL, LLaVA, gpt-oss. Each shows its size, run mode (GPU, mixed, CPU) and capability badges: text, code, reasoning, images, tools. What a model cannot do is clear at a glance.
 - **Sets everything up by itself.** Downloads the Ollama installer with resume, verifies its digital signature, installs silently (no administrator rights), downloads the model with a progress bar. You can choose the folders for Ollama and for models, and move models with one button.
 - **Chat.** Streaming replies, Markdown and code blocks, several chats, a "Think" mode (shows the reasoning), attaching text files and images (for models that understand them), reply speed in tokens per second.
+- **Questions about your documents.** Choose a folder with PDF, DOCX, TXT or MD files and the model answers from them, showing its sources under the reply: the file and the PDF page. Click one to open the file. Everything runs on your PC; the documents are not sent anywhere and not changed.
+- **One-click helpers:** translate, fix a text, summarize, write a letter, explain code.
 - **"About the model" panel:** capabilities, size, context length, where the model runs (GPU or CPU), Ollama version.
 - **Updates:** checks for new versions of Ollama, your models and the app itself and updates them on request; chats and models stay in place.
 - **Copes with a bad connection:** an interrupted download continues on its own, and if a VPN gets in the way, the app explains what to switch.
@@ -42,6 +44,16 @@ Nothing to install, no Python needed. Works on Windows 10 and 11.
 |:--|:--|
 | About the model | "Your computer": hardware, folders, uninstall |
 
+![An answer from documents with sources and page numbers below it](docs/screenshots/en/06-documents.png)
+
+## Questions about documents
+
+1. Click "My documents" and choose a folder. The first time, the app asks for permission to download a small search model (EmbeddingGemma, about 0.6 GB, multilingual).
+2. Wait while the app reads the files. You can cancel and continue later; an update reads only new and changed files.
+3. Ask in the chat with the "Documents" button turned on. Specific questions work best: amounts, dates, terms, names. It cannot summarize a whole folder at once: the model sees only the matching fragments.
+
+Scans without text, password-protected and damaged files and old `.doc` files are skipped and listed with the reason. The limit is 5,000 files or roughly 20,000 pages. Check the answers against the sources: any model can be wrong.
+
 ## Install
 
 1. Download **[LocalAI.zip](https://github.com/OlegChe77/local-ai/releases/latest/download/LocalAI.zip)** (always the latest version) and unpack it.
@@ -57,7 +69,7 @@ Disk space: the Ollama installer and Ollama itself take about 3 GB, plus the mod
 - The chat talks to Ollama on the same computer (`127.0.0.1`); nothing is sent out.
 - The network is used only to download Ollama from ollama.com, models from registry.ollama.ai, and to check for updates (GitHub and the Ollama registry).
 - If a system proxy is turned on in Windows, model downloads go through it.
-- Settings and chats live in `%APPDATA%\LocalAI`; no accounts, no telemetry.
+- Settings, chats and the document index (it contains the text of your files) live in `%APPDATA%\LocalAI`; you can delete the index in the "My documents" window; no accounts, no telemetry.
 - On exit the app stops Ollama if it started it. An Ollama that was already running keeps running.
 
 ## The model does not download
@@ -88,4 +100,4 @@ Questions and bug reports: Telegram, **https://t.me/ZeroCool77** (the "Contacts"
 
 ## License
 
-[MIT](LICENSE). Ollama and the models have their own licenses.
+[MIT](LICENSE). Ollama and the models have their own licenses. PDF text is read by [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) (BSD-3-Clause / Apache-2.0) with the PDFium library.

@@ -1,3 +1,4 @@
 pywebview
 pyinstaller
 pillow
+pypdfium2

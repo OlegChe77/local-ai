@@ -49,6 +49,10 @@ MODELS = [
 MODELS.sort(key=lambda m: m["size"])
 BY_ID = {m["id"]: m for m in MODELS}
 
+# Модель поиска по документам (эмбеддинги) — не для чата, в список моделей не входит. Многоязычная; на русских вопросах
+# нашла нужный фрагмент в первой тройке в 17 случаях из 17 (bge-m3 — 16, qwen3-embedding:0.6b — 13). Размер — по реестру.
+EMBED = {"id": "embeddinggemma:300m", "title": "EmbeddingGemma 300M", "size": 0.58}
+
 _FROM_OLLAMA = {"completion": "text", "thinking": "think", "vision": "vision", "tools": "tools"}
 
 
