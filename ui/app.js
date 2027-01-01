@@ -24,6 +24,7 @@ const S = {
   pathEdit: null, pathErr: '', pathBusy: false,
   app: null, appLater: '',
   docs: null, docsOn: store.get('docsOn', false), docsErr: '', docsEdit: false, docJob: null, docPoll: null, helper: null,
+  addr: { edit: false, url: '', busy: false, ok: '', err: '' }, ctx: null, modelsErr: '',
   tab: 'catalog', hf: { q: '', items: null, kind: '', error: '', busy: false, check: '', fail: {} },
 };
 
@@ -38,6 +39,10 @@ const hfRef = (id) => { const m = /^(?:hf\.co|huggingface\.co)\/([^/]+)\/([^:]+)
 const titleOf = (id) => modelById(id)?.title || hfRef(id)?.title || id;
 const recommended = () => S.st.models.find((m) => m.recommended);
 const installedIds = () => S.st.installed.map((m) => m.id);
+// Свой адрес Ollama: noLink — не отвечает (программа её не запускает), farAway — она на другом компьютере.
+const noLink = () => !!S.st?.address?.custom && !S.st.engine.running;
+const farAway = () => !!S.st?.address && !S.st.address.local;
+const addrHost = () => S.st.address.url.replace(/^https?:\/\//, '');
 const fmtNum = (n) => Number(n).toLocaleString(S.lang === 'ru' ? 'ru-RU' : 'en-US');
 // Возможности: у установленной модели — из Ollama, у остальных — из каталога.
 const capsOf = (id) => S.st?.installed.find((m) => m.id === id)?.caps || modelById(id)?.caps || [];
@@ -57,6 +62,7 @@ const ICON = {
   summary: '<path d="M4 5h16M4 10h16M4 15h9"/><path d="M15 18l2 2 4-4"/>',
   letter: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
 };
 const icon = (k, size = 14) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
@@ -141,6 +147,7 @@ const drive = (p) => (/^[a-z]:/i.test(p || '') ? ' ' + p.slice(0, 2).toUpperCase
 /* ---------- куда ставить ---------- */
 const shortPath = (p) => (p.length > 30 ? `${p.slice(0, 9)}…${p.slice(-20)}` : p);
 function pathsHTML() {
+  if (S.st.address.custom) return `<div class="paths"><div class="ptitle">${t('whereTitle')}</div><p class="muted small">${t('addrPaths')}</p></div>`;
   const P = S.st.paths;
   const row = (k, label) => {
     const p = P[k];
@@ -207,8 +214,94 @@ async function applyPath(kind, path) {
   }
 }
 
+/* ---------- адрес Ollama ---------- */
+function addrHTML() {
+  const a = S.addr, now = S.st.address, off = a.busy ? 'disabled' : '';
+  const row = a.edit
+    ? `<input class="pinput" id="addrIn" value="${esc(a.url)}" placeholder="${esc(now.default_url)}" aria-label="${esc(t('addrTitle'))}" spellcheck="false" autocomplete="off">
+       <button type="button" class="btn sm" id="addrCheck" ${off}>${t('addrCheck')}</button>
+       <button type="button" class="btn sm primary" id="addrSave" ${off}>${t('addrSave')}</button>
+       <button type="button" class="btn sm" id="addrNo">${t('cancel')}</button>`
+    : `<div class="pv"><code title="${esc(now.url)}">${esc(now.url)}</code></div>
+       <button type="button" class="btn sm" id="addrCheck" ${off}>${t('addrCheck')}</button>
+       <button type="button" class="btn sm" id="addrEdit" ${off}>${t('change')}</button>
+       ${now.custom ? `<button type="button" class="btn sm" id="addrReset" ${off}>${t('addrReset')}</button>` : ''}`;
+  const err = a.err || now.error;
+  const state = a.busy ? `<p class="muted small">${t('checking')}</p>` : err ? errHTML(err) : a.ok ? `<p class="small">${esc(a.ok)}</p>` : '';
+  return `<div class="paths"><div class="ptitle">${t('addrTitle')}</div><div class="prow wrap">${row}</div>${state}
+    ${farAway() && now.custom ? `<p class="err small">${t('addrFarNow', { host: esc(now.host) })}</p>` : ''}
+    <p class="muted small">${t(now.custom ? 'addrOwn' : 'addrHint')}</p></div>`;
+}
+function bindAddr() {
+  const a = S.addr, inp = $('#addrIn'), on = (id, f) => { if ($(id)) $(id).onclick = f; };
+  const leave = () => { Object.assign(a, { edit: false, ok: '', err: '' }); renderPc(); };
+  on('#addrEdit', () => { Object.assign(a, { edit: true, url: S.st.address.url, ok: '', err: '' }); renderPc(); $('#addrIn').focus(); $('#addrIn').select(); });
+  on('#addrNo', leave);
+  on('#addrCheck', () => checkAddr(a.edit ? a.url : S.st.address.url));
+  on('#addrSave', () => saveAddr(a.url));
+  on('#addrReset', () => saveAddr(S.st.address.default_url));
+  if (!inp) return;
+  inp.oninput = () => { a.url = inp.value; };
+  inp.onkeydown = (e) => { if (e.key === 'Enter') saveAddr(a.url); if (e.key === 'Escape') leave(); };
+}
+async function checkAddr(url) {
+  const a = S.addr;
+  if (a.busy) return null;
+  Object.assign(a, { busy: true, ok: '', err: '' }); renderPc();
+  let r;
+  try { r = await (await api('/api/address/check', { url })).json(); } catch (e) { r = { error: 'net_lost:' + e.message }; }
+  a.busy = false;
+  if (!r.ok) a.err = r.error;
+  else a.ok = r.running ? t('addrOk', { v: r.version || '?', n: fmtNum(r.models.length) }) : t('addrDefaultOff');
+  renderPc();
+  return r.ok ? r : null;
+}
+// Другой адрес — другой список моделей, а если он не на этом ПК, туда уйдёт и переписка: всегда с подтверждением.
+async function saveAddr(url) {
+  const a = S.addr, now = S.st.address, r = await checkAddr(url);
+  if (!r) return;
+  if (r.url === now.url && !now.error) { a.edit = false; return renderPc(); }
+  const notes = [];
+  if (!r.local) notes.push(['err', t('addrFarWarn', { host: r.url.replace(/^https?:\/\//, '') }) + (r.url.startsWith('http:') ? ' ' + t('addrFarHttp') : '')]);
+  if (!r.default) notes.push(['', t('addrOwn')]);
+  if (S.model && r.running && !r.models.includes(S.model)) notes.push(['', r.models.length ? t('addrNoModel', { sel: titleOf(S.model) }) : t('addrNoModels')]);
+  const extra = notes.map(([c, x]) => `<p class="${c || 'small'}">${esc(x)}</p>`).join('');
+  const text = r.default ? t('addrBackText', { url: r.url }) : t('addrSaveText', { url: r.url, ok: a.ok });
+  if (!(await confirmDlg(t('addrSaveTitle'), text, { extra, yes: t(r.local ? 'addrSaveYes' : 'addrFarYes'), no: t('cancel'), danger: !r.local }))) return;
+  if (!(await stopDocsJob())) return;
+  if (S.streaming) S.streaming.abort();
+  a.busy = true; renderPc();
+  let s;
+  try { s = await (await api('/api/address', { url: r.url, remote_ok: !r.local })).json(); } catch (e) { s = { error: 'net_lost:' + e.message }; }
+  a.busy = false;
+  if (!s.ok) { a.err = s.error; a.ok = ''; return renderPc(); }
+  a.edit = false; S.upd = null;
+  await reconnect();
+  checkUpdates(false);
+}
+async function reconnect() {
+  S.st = await getJSON('/api/state');
+  S.statFor = S.stat = S.ctx = S.hf.items = null;
+  if (installedIds().length) { ensureModel(); show('chat'); } else show('welcome');
+  render(); loadDocs();
+}
+// Свой адрес молчит: ставить Ollama незачем — её надо запустить там, где она есть.
+function renderNoLink() {
+  const moved = S.st.address.error;
+  $('#recCard').innerHTML = `<h3>${t('addrTitle')}</h3><div class="name">${t('addrOffTitle')}</div>
+    <div class="desc"><code>${esc(S.st.address.url)}</code></div>
+    <div class="desc">${t(moved ? 'err_' + moved : 'err_addr_off')}</div><div style="flex:1"></div>
+    ${moved ? '' : `<button class="btn primary big" id="linkRetry" ${S.pcBusy ? 'disabled' : ''}>${t(S.pcBusy ? 'checking' : 'recheck')}</button>`}
+    <button class="link" id="linkEdit">${t('addrOther')}</button><button class="link" id="linkReset">${t('addrReset')}</button>`;
+  if ($('#linkRetry')) $('#linkRetry').onclick = async () => { S.pcBusy = true; renderNoLink(); try { await reconnect(); } catch { /* программа закрывается */ } S.pcBusy = false; render(); };
+  $('#linkEdit').onclick = () => { openPc(); $('#addrEdit').click(); };
+  $('#linkReset').onclick = () => { openPc(); saveAddr(S.st.address.default_url); };
+}
+
 function renderWelcome() {
   $('#hwStats').innerHTML = hwStatsHTML(S.st.hw);
+  $('.hero p').textContent = t(farAway() ? 'heroTextFar' : 'heroText', { host: S.st.address.host });
+  if (noLink()) return renderNoLink();
   const m = modelById(S.sel) || recommended();
   S.sel = m.id;
   $('#recCard').innerHTML = `
@@ -220,10 +313,12 @@ function renderWelcome() {
     <div style="flex:1"></div>
     ${pathsHTML()}
     <button class="btn primary big" id="installBtn" ${S.pathBusy ? 'disabled' : ''}>${t('install')}</button>
-    <button class="link" id="otherBtn">${t('chooseOther')}</button>`;
+    <button class="link" id="otherBtn">${t('chooseOther')}</button>
+    <button class="link" id="addrBtn">${t(S.st.address.custom ? 'addrOther' : 'addrWelcome')}</button>`;
   bindPaths($('#recCard'));
   $('#installBtn').onclick = () => startInstall(m.id);
   $('#otherBtn').onclick = () => openModels();
+  $('#addrBtn').onclick = () => { openPc(); $('#addrEdit').click(); };
 }
 
 async function startInstall(id) {
@@ -309,7 +404,7 @@ function errHTML(e) {
 }
 
 /* ---------- каталог моделей ---------- */
-function openModels() { $('#modelsModal').hidden = false; renderModels(); }
+function openModels() { S.modelsErr = ''; $('#modelsModal').hidden = false; renderModels(); }
 const tabsHTML = () => `<div class="tabs" role="tablist">${[['catalog', t('tabCatalog')], ['hf', 'Hugging Face']].map(([k, n]) =>
   `<button type="button" role="tab" aria-selected="${S.tab === k}" class="${S.tab === k ? 'on' : ''}" data-tab="${k}">${n}</button>`).join('')}</div>`;
 function bindModels(root) {
@@ -330,7 +425,8 @@ function renderModels() {
     <div class="info"><div class="t">${esc(m.title)} ${m.recommended ? `<span class="star">★ ${t('recommended')}</span>` : ''}</div>
     <div class="d">${t('tag_' + m.tag)}</div><div class="badges" style="margin-top:6px">${modelBadges(m)}</div>
     ${capChips(capsOf(m.id), false)}</div>${extra}</div>`;
-  let html = '';
+  let html = S.modelsErr ? errHTML(S.modelsErr) : '';
+  if (farAway()) html += `<p class="warnt small">${t('addrFit', { host: esc(S.st.address.host) })}</p>`;
   if (inChat) {
     html += `<div class="sect">${t('installed')}</div>`;
     html += rows.filter((m) => have.has(m.id)).map((m) => row(m, ownedButtons(m.id))).join('');
@@ -447,14 +543,15 @@ async function useModel(id) {
   S.model = id; store.set('model', id); $('#modelsModal').hidden = true; render();
 }
 async function removeModel(id) {
-  if (!(await confirmDlg(t('cRemoveTitle'), t('cRemoveText', { sel: titleOf(id) })))) return;
-  await api('/api/delete', { model: id });
+  if (!(await confirmDlg(t('cRemoveTitle'), t('cRemoveText', { sel: titleOf(id) }) + (S.st.address.custom ? ' ' + t('addrRemove', { host: addrHost() }) : '')))) return;
+  const r = await (await api('/api/delete', { model: id })).json();
+  S.modelsErr = r.ok ? '' : 'delete';
   S.st = await getJSON('/api/state');
   renderModels();
 }
 
 /* ---------- о модели и обновления ---------- */
-function openAbout() { $('#aboutModal').hidden = false; S.info = null; renderAbout(); loadAbout(); }
+function openAbout() { $('#aboutModal').hidden = false; S.info = S.ctx = null; renderAbout(); loadAbout(); }
 async function loadAbout() {
   const id = S.model;
   try { const r = await api('/api/model?name=' + encodeURIComponent(id)); S.info = r.ok ? await r.json() : {}; } catch { S.info = {}; }
@@ -475,7 +572,7 @@ function renderChip() {
   $('#modelChip').title = t('about');
 }
 function renderAbout() {
-  const body = $('#aboutBody'), i = S.info;
+  const body = $('#aboutBody'), i = S.info, typing = document.activeElement?.id === 'ctxIn';
   if (!i) { body.innerHTML = `<p class="muted">${t('loading')}</p>`; return; }
   const title = titleOf(S.model);
   const caps = i.caps || capsOf(S.model);
@@ -484,7 +581,7 @@ function renderAbout() {
   const ctx = i.ctx_max ? t('ctxVal', { max: fmtNum(i.ctx_max) }) + (w && w.ctx ? ` <small class="muted">(${t('ctxNow', { now: fmtNum(w.ctx) })})</small>` : '') : '—';
   const u = S.upd, e = u?.engine, mu = u?.models?.[S.model];
   const unknown = S.updBusy ? t('checking') : t('updUnknown');
-  const eLine = !e || e.error ? unknown : e.available ? t('updAvail', { v: e.latest }) : t('upToDate');
+  const eLine = e?.foreign ? t('updForeign') : !e || e.error ? unknown : e.available ? t('updAvail', { v: e.latest }) : t('upToDate');
   const mLine = !mu || mu.error ? unknown : !mu.checked ? t('updNotChecked') : mu.available ? t('modelUpd') : t('modelFresh');
   body.innerHTML = `
     <div class="about-head"><div class="info"><div class="name">${esc(title)}</div>
@@ -500,16 +597,76 @@ function renderAbout() {
       <span>${t('where')}</span><b>${where}</b>
       <span>${t('ollamaVer')}</span><b>${esc(i.version || '—')}</b>
     </div>
+    ${ctxHTML(i)}
     <div class="sect">${t('updates')}</div>
     <div class="mrow"><div class="info"><div class="t">Ollama ${esc(e?.current || i.version || '')}</div><div class="d ${e?.available ? 'warnt' : ''}">${eLine}</div></div>
       ${e?.available ? `<button class="btn sm primary" id="updEngine">${t('update')}</button>` : ''}</div>
     <div class="mrow"><div class="info"><div class="t">${esc(title)}</div><div class="d ${mu?.available ? 'warnt' : ''}">${mLine}</div></div>
       ${mu?.available ? `<button class="btn sm primary" id="updModel">${t('update')}</button>` : ''}</div>
     <div class="row"><button class="btn sm" id="updCheck" ${S.updBusy ? 'disabled' : ''}>${S.updBusy ? t('checking') : t('checkNow')}</button></div>`;
+  bindCtx(typing);
   $('#aboutModels').onclick = () => { $('#aboutModal').hidden = true; openModels(); };
   $('#updCheck').onclick = () => checkUpdates(true);
   if ($('#updEngine')) $('#updEngine').onclick = updateEngine;
   if ($('#updModel')) $('#updModel').onclick = () => updateModel(S.model);
+}
+/* ---------- контекст модели ---------- */
+// S.ctx — выбранное на экране: {model, mode, text, fit, err, saved}; сохранённое — в S.info.ctx_cfg.
+function ctxState(i) {
+  const c = i.ctx_cfg;
+  if (S.ctx?.model !== S.model) { S.ctx = { model: S.model, mode: c.mode, text: String(c.value || ''), fit: null, err: '', saved: false }; loadFit(); }
+  return S.ctx;
+}
+const ctxNumber = (s) => { const m = /^(\d+)([kк]?)$/i.exec(s.replace(/[\s\u00a0.,_]/g, '')); return m ? m[1] * (m[2] ? 1024 : 1) : 0; };
+function ctxHTML(i) {
+  const c = i.ctx_cfg;
+  if (!c) return '';
+  const x = ctxState(i), f = x.fit;
+  const note = x.mode === 'auto' ? t('ctxAutoNote') : x.mode === 'file' ? (c.file ? t('ctxFileNote', { n: fmtNum(c.file) }) : t('ctxFileNone'))
+    : t('ctxOwnNote', { min: fmtNum(c.min), max: fmtNum(c.max) });
+  const warn = f && f.mode !== 'gpu' ? t({ mixed: 'ctxMixed', cpu: 'ctxCpu', no: 'ctxNoFit' }[f.mode], { ctx: fmtNum(f.ctx), need: fmtGB(f.need), vram: fmtGB(f.vram) })
+    : farAway() && x.mode !== 'auto' ? t('ctxFar') : '';
+  return `<div class="ctxset"><span class="muted small">${t('ctxLen')}</span><div class="seg" role="group" aria-label="${esc(t('ctxLen'))}">${['auto', 'file', 'own'].map((k) =>
+    `<button type="button" data-ctx="${k}" class="${x.mode === k ? 'on' : ''}" aria-pressed="${x.mode === k}">${t('ctxM_' + k)}</button>`).join('')}</div>
+    ${x.mode === 'own' ? `<input class="pinput" id="ctxIn" value="${esc(x.text)}" list="ctxList" inputmode="numeric" aria-label="${esc(t('ctxLen'))}" spellcheck="false" autocomplete="off">
+      <datalist id="ctxList">${[4096, 8192, 16384, 32768, 65536, 131072].filter((n) => n <= c.max).map((n) => `<option value="${n}">`).join('')}</datalist>
+      <button type="button" class="btn sm primary" id="ctxSave">${t('ctxApply')}</button>` : ''}
+    <p class="muted small">${note}</p>${x.err ? `<p class="err small">${esc(errText(x.err))}</p>` : ''}
+    <p class="warnt small" id="ctxWarn" ${warn ? '' : 'hidden'}>${warn}</p>${x.saved ? `<p class="small">${t('ctxSaved')}</p>` : ''}</div>`;
+}
+function bindCtx(typing) {
+  const inp = $('#ctxIn'), x = S.ctx;
+  $('#aboutBody').querySelectorAll('[data-ctx]').forEach((b) => { b.onclick = () => {
+    const k = b.dataset.ctx;
+    Object.assign(x, { mode: k, err: '', saved: false, fit: null });
+    if (k !== 'own') return saveCtx(k);
+    if (!ctxNumber(x.text)) x.text = String(S.info.where?.ctx || S.info.ctx_cfg.file || 8192);
+    renderAbout(); $('#ctxIn').focus(); $('#ctxIn').select(); loadFit();
+  }; });
+  if (!inp) return;
+  if (typing) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  let timer;
+  inp.oninput = () => { x.text = inp.value; x.saved = false; clearTimeout(timer); timer = setTimeout(loadFit, 300); };
+  inp.onkeydown = (e) => { if (e.key === 'Enter') saveCtx(ctxNumber(x.text)); };
+  $('#ctxSave').onclick = () => saveCtx(ctxNumber(x.text));
+}
+async function loadFit() {
+  const x = S.ctx, value = x.mode === 'own' ? ctxNumber(x.text) : x.mode, asked = `${x.mode}:${value}`;
+  x.asked = asked;
+  if (value === 'auto' || !value) x.fit = null;
+  else {
+    const r = await getJSON(`/api/ctx?name=${encodeURIComponent(x.model)}&value=${value}`).catch(() => ({}));
+    if (x.asked !== asked) return;   // уже набрали другое
+    x.fit = r.fit;
+  }
+  if (S.ctx === x && S.info?.ctx_cfg && !$('#aboutModal').hidden) renderAbout();
+}
+async function saveCtx(value) {
+  const x = S.ctx, r = await (await api('/api/ctx', { model: x.model, value })).json().catch(() => ({ error: 'ctx_bad' }));
+  if (S.ctx !== x) return;
+  x.err = r.ok ? '' : r.error; x.saved = !!r.ok;
+  if (r.ok) { S.info.ctx_cfg = r.ctx_cfg; if (x.mode === 'own') x.text = String(r.ctx_cfg.value); }
+  renderAbout(); loadFit();
 }
 // Обновления — тоже изменение модели/движка, поэтому только после подтверждения.
 async function updateEngine() {
@@ -531,9 +688,10 @@ async function startUpdate(model) {
 }
 
 /* ---------- ваш компьютер ---------- */
-function openPc() { S.pathEdit = null; S.pathErr = ''; $('#pcModal').hidden = false; renderPc(); }
+function openPc() { S.pathEdit = null; S.pathErr = ''; Object.assign(S.addr, { edit: false, ok: '', err: '' }); $('#pcModal').hidden = false; renderPc(); }
 function renderPc() {
   $('#pcStats').innerHTML = hwStatsHTML(S.st.hw);
+  $('#pcAddr').innerHTML = addrHTML(); bindAddr();
   $('#pcPaths').innerHTML = pathsHTML();
   bindPaths($('#pcPaths'));
   $('#pcVersion').textContent = `Local AI ${S.st.version}`;
@@ -554,8 +712,8 @@ async function uninstallAll() {
   const item = (k, title, info, on = true) => `<label class="${on ? '' : 'off'}"><input type="checkbox" data-u="${k}" ${on ? 'checked' : 'disabled'}>
     <span><b>${title}</b><small>${info}</small></span></label>`;
   const extra = `<div class="uchecks">
-    ${item('models', t('uModels'), u.models.count ? t('uModelsInfo', { n: u.models.count, size: fmtGB(u.models.gb), path: esc(u.models.path) }) : t('uModelsNone', { path: esc(u.models.path) }))}
-    ${item('engine', t('uEngine'), u.engine.installed ? t('uEngineInfo', { path: esc(u.engine.path) }) : t('uEngineNone'), u.engine.installed)}
+    ${u.foreign ? `<p class="small">${t('uForeign')}</p>` : item('models', t('uModels'), u.models.count ? t('uModelsInfo', { n: u.models.count, size: fmtGB(u.models.gb), path: esc(u.models.path) }) : t('uModelsNone', { path: esc(u.models.path) }))}
+    ${u.foreign ? '' : item('engine', t('uEngine'), u.engine.installed ? t('uEngineInfo', { path: esc(u.engine.path) }) : t('uEngineNone'), u.engine.installed)}
     ${item('app', t('uApp'), t('uAppInfo', { path: esc(u.app.data) }) + (u.app.exe ? ' ' + t('uAppExe', { path: esc(u.app.exe) }) : ''))}</div>`;
   const picked = (ex) => [...ex.querySelectorAll('[data-u]:checked')].map((x) => x.dataset.u);
   if (!(await confirmDlg(t('uTitle'), t('uText'), { extra, yes: t('uNext'), no: t('cancel'), danger: true, valid: (ex) => picked(ex).length > 0 }))) return;
@@ -601,7 +759,7 @@ function renderSideStats() {
     <span>${t('where')}</span><b>${where}</b>${w && w.mode !== 'cpu' ? `<small>${t('vramPct', { pct: w.vram_pct })}</small>` : ''}
     <span>${t('ctxLen')}</span><b title="${i?.ctx_max ? esc(t('ctxVal', { max: fmtNum(i.ctx_max) })) : ''}">${ctx}</b>
     <span>${t('speed')}</span><b>${sp ? t('tps', { n: fmtNum(sp.toFixed(1)) }) : `<i class="muted">${t('noSpeed')}</i>`}</b>
-    <span>Ollama</span><b>${esc(i?.version || '—')}</b>`;
+    <span>Ollama</span><b>${esc(i?.version || '—')}</b>${S.st.address.custom ? `<span>${t('addrShort')}</span><b class="${farAway() ? 'warnt' : ''}" title="${esc(S.st.address.url)}">${esc(addrHost())}</b>` : ''}`;
 }
 
 /* ---------- вопросы по документам ---------- */
@@ -623,7 +781,7 @@ function renderDocs() {
   if ($('#docsModal').hidden) return;
   const d = S.docs, body = $('#docsBody');
   if (!d) { body.innerHTML = S.docsErr ? errHTML(S.docsErr) : `<p class="muted">${t('loading')}</p>`; return; }
-  const intro = `<p>${t('docsIntro')}</p><p class="small">${t('docsPrivate')}</p>`;
+  const intro = `<p>${t('docsIntro')}</p><p class="small ${farAway() ? 'warnt' : ''}">${t(farAway() ? 'docsPrivateFar' : 'docsPrivate', { host: esc(S.st.address.host) })}</p>`;
   const err = S.docsErr ? errHTML(S.docsErr) : '';
   if (j) {
     const dl = j.step === 'model', counted = dl ? j.phase === 'download' && j.total : j.phase === 'index' && j.total;
@@ -868,12 +1026,13 @@ function newChat() {
   S.chats.unshift(n); S.chat = n.id; store.set('chat', S.chat);
 }
 function ensureModel() {
+  if (noLink()) return;   // связь вернётся — и выбранная модель тоже
   const ids = installedIds();
   if (!ids.includes(S.model)) { S.model = ids[0] || null; store.set('model', S.model); }
 }
 function renderChat() {
   ensureModel();
-  if (!S.model) { show('welcome'); return renderWelcome(); }
+  if (!S.model || noLink()) { show('welcome'); return renderWelcome(); }
   if (!curChat()) newChat();
   const caps = capsOf(S.model);
   renderChip();
@@ -901,7 +1060,7 @@ function renderChat() {
 function renderMessages() {
   const c = curChat(), box = $('#messages');
   if (!c.messages.length) {
-    box.innerHTML = `<div class="empty"><h2>${t('emptyTitle')}</h2><p>${t('emptyText')}</p>
+    box.innerHTML = `<div class="empty"><h2>${t('emptyTitle')}</h2><p>${t(farAway() ? 'emptyTextFar' : 'emptyText', { host: esc(S.st.address.host) })}</p>
       <div class="helpers">${HELPERS.map(([k, ic]) => `<button type="button" class="helper ${S.helper === k ? 'on' : ''}" data-helper="${k}">${icon(ic, 18)}<span><b>${t('h_' + k)}</b><small>${t('hd_' + k)}</small></span></button>`).join('')}</div>
       <div class="sugg">${['s1', 's2', 's3'].map((k) => `<button data-s="${k}">${t(k)}</button>`).join('')}</div></div>`;
     box.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => { S.helper = null; send(t(b.dataset.s), true); }; });
@@ -916,7 +1075,7 @@ function msgHTML(m, live, pop) {
     const imgs = m.images?.length ? `<div class="imgs">${m.images.map((b) => `<img src="data:image/jpeg;base64,${b}" alt="">`).join('')}</div>`
       : m.imagesDropped ? `<div class="small" style="opacity:.8">[${t('imageMsg')}]</div>` : '';
     const files = m.files?.length ? `<div class="fchips">${m.files.map((f) => fileChip(f)).join('')}</div>` : '';
-    return `<div class="msg user${cls}"><div class="bubble">${imgs}${m.helper ? `<div class="fchips"><span class="fchip">${icon(m.helper, 14)}${t('h_' + m.helper)}</span></div>` : ''}${files}${esc(m.content).replace(/\n/g, '<br>')}</div></div>`;
+    return `<div class="msg user${cls}"><div class="bubble">${imgs}${m.helper ? `<div class="fchips"><span class="fchip">${icon(m.helper, 14)}${t('h_' + m.helper)}</span></div>` : ''}${files}${m.content ? `<div class="utext">${esc(m.content)}</div>` : ''}</div></div>`;
   }
   return `<div class="msg ai${cls}"><div class="avatar">AI</div><div class="bubble"${bubblePh(m, live)}>${bubbleInner(m, live)}</div></div>`;
 }
@@ -928,7 +1087,21 @@ function bubbleInner(m, live) {
   const think = m.thinking ? `<details class="think" ${thinkingNow ? 'open' : ''}><summary>${thinkingNow ? `<span class="dots">${t('thinkingNow')}</span>` : t('thinking')}</summary>${esc(m.thinking).replace(/\n/g, '<br>')}</details>` : '';
   // До первого токена пузырь пуст — показываем, что происходит (загрузка модели в память может идти долго).
   const wait = thinkingNow && !m.thinking ? `<div class="typing"><span class="spin"></span><span class="dots">${t(m.status === 'loading' ? 'loadingModel' : m.status === 'search' ? 'docsSearching' : 'waitReply')}</span></div>` : '';
-  return `${think}${wait}<div class="md ${live && !wait ? 'cursor' : ''}">${md(m.content)}${m.error ? errHTML(m.error) : ''}</div>${live || m.error ? '' : sourcesHTML(m)}${noteHTML(m, live)}`;
+  return `${think}${wait}<div class="md ${live && !wait ? 'cursor' : ''}">${md(m.content)}${m.error ? errHTML(m.error) : ''}</div>${live || m.error ? '' : sourcesHTML(m)}${noteHTML(m, live)}${!live && answerText(m) ? `<div class="acts"><button type="button" class="copy-msg" title="${esc(t('copyReplyTip'))}">${icon('copy', 14)}<span>${t('copy')}</span></button></div>` : ''}`;
+}
+
+// Ответ для копирования: исходный Markdown без рассуждений. Часть моделей пишет их прямо в ответ и закрывает </think>.
+const answerText = (m) => (m.content || '').replace(/^(?:(?!```)[\s\S])*?(?<!`)<\/think>/, '').trim();
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* нет доступа или окно не в фокусе — старым способом */ }
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.cssText = 'position:fixed;opacity:0'; document.body.append(ta); ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove(); return ok;
+}
+async function copyBtn(label, text) {
+  label.textContent = t(await copyText(text) ? 'copied' : 'copyFail');
+  setTimeout(() => { label.textContent = t('copy'); }, 1200);
 }
 
 // Пояснения под ответом: диалог не поместился в контекст, ответ оборвался.
@@ -974,7 +1147,7 @@ function md(src) {
 // plain — готовый вопрос из пустого чата: он не про документы.
 async function send(text, plain) {
   const c = curChat();
-  text = (text || '').trim();
+  text = (text || '').replace(/^(?:[^\S\n]*\n)+/, '').trimEnd();   // отступ первой строки сохраняем: это может быть код
   const images = S.pending, files = S.pendingFiles;
   if ((!text && !images.length && !files.length) || S.streaming) return;
   const msg = { role: 'user', content: text }, askDocs = !plain && !!text && docsActive();
@@ -982,7 +1155,7 @@ async function send(text, plain) {
   if (images.length) msg.images = images;
   if (files.length) msg.files = files;
   c.messages.push(msg);
-  if (c.messages.length === 1) c.title = ((msg.helper ? t('h_' + msg.helper) + ': ' : '') + (text || files[0]?.name || t('imageMsg'))).slice(0, 40);
+  if (c.messages.length === 1) c.title = ((msg.helper ? t('h_' + msg.helper) + ': ' : '') + (text.trim() || files[0]?.name || t('imageMsg'))).slice(0, 40);
   S.helper = null; S.pending = []; S.pendingFiles = []; renderAttach();
   const reply = { role: 'assistant', content: '', thinking: '' };
   c.messages.push(reply);
@@ -1073,9 +1246,16 @@ $('#newChatBtn').onclick = () => { if (!S.streaming) { newChat(); renderChat(); 
 document.addEventListener('click', (e) => { const b = e.target.closest('[data-helper]'); if (b) toggleHelper(b.dataset.helper); });
 $('#messages').addEventListener('click', (e) => {
   const src = e.target.closest('[data-src]'); if (src) { openSource(src.dataset.src); return; }
-  const b = e.target.closest('.copy'); if (!b) return;
-  navigator.clipboard?.writeText(b.parentElement.querySelector('code').textContent);
-  b.textContent = t('copied'); setTimeout(() => { b.textContent = t('copy'); }, 1200);
+  const b = e.target.closest('.copy, .copy-msg'); if (!b) return;
+  if (b.classList.contains('copy')) copyBtn(b, b.parentElement.querySelector('code').textContent);
+  else copyBtn(b.querySelector('span'), answerText(curChat().messages[[...$('#messages').children].indexOf(b.closest('.msg'))]));
+});
+// Правая кнопка без выделения: выделяем блок кода или всё сообщение, чтобы в меню было «Копировать».
+$('#messages').addEventListener('contextmenu', (e) => {
+  const sel = getSelection(), bub = e.target.closest('.bubble');
+  if (!bub || !sel.isCollapsed || e.target.closest('img, button, a')) return;
+  const el = e.target.closest('.codeblock')?.querySelector('code') || e.target.closest('.think') || bub.querySelector('.md, .utext');
+  if (el) sel.selectAllChildren(el);
 });
 $('#modelChip').onclick = openAbout;
 $('#aboutClose').onclick = () => { $('#aboutModal').hidden = true; };
@@ -1083,7 +1263,8 @@ $('#aboutModal').onclick = (e) => { if (e.target.id === 'aboutModal') $('#aboutM
 $('#fileInput').onchange = (e) => { addImages([...e.target.files]); e.target.value = ''; };
 $('#input').addEventListener('paste', (e) => {
   const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
-  if (files.length && canSee()) { e.preventDefault(); addImages(files); }
+  // Word и Excel кладут рядом с текстом его снимок — тогда нужен текст.
+  if (files.length && canSee() && !e.clipboardData.getData('text/plain')) { e.preventDefault(); addImages(files); }
 });
 $('.comp-box').addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); });
 // Перетаскивание: картинки — если модель их понимает, остальное — как текстовые файлы.

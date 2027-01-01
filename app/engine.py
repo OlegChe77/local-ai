@@ -14,10 +14,11 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PORT = int(os.environ.get("LOCALAI_OLLAMA_PORT") or 11434)   # другой порт — только для проверок рядом с чужой Ollama
-BASE = f"http://127.0.0.1:{PORT}"
+DEFAULT_URL = f"http://127.0.0.1:{PORT}"   # здесь Ollama запускаем и обновляем мы; о своём адресе — раздел «адрес Ollama»
 SETUP_URL = "https://ollama.com/download/OllamaSetup.exe"
 RELEASES_URL = "https://api.github.com/repos/ollama/ollama/releases/latest"
 REGISTRY = "https://registry.ollama.ai"
@@ -44,15 +45,6 @@ UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
 _demo = {"engine": False, "models": [], "version": "0.40.0", "latest": "0.40.13", "fresh": set(), "models_dir": ""}
 _show_cache = {}
 _shutting = False
-
-# К самой Ollama — всегда напрямую: системный прокси Windows часто включён без исключения для 127.0.0.1,
-# и urllib послал бы через него и локальные запросы.
-_local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-def local_open(req, timeout):
-    return _local.open(req, timeout=timeout)
-
 
 def _is_cert_error(e):
     reason = getattr(e, "reason", e)
@@ -100,6 +92,183 @@ def save_settings(**kw):
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(SETTINGS, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
+
+
+# ---------- адрес Ollama ----------
+# Свой адрес (ollama_url в настройках) — прокси или чужая Ollama. Программа ею только пользуется: не запускает, не гасит,
+# не обновляет и не трогает папки на диске — custom() закрывает все такие пути.
+class Address:
+    def __init__(self, url, remote_ok=True):
+        u = urllib.parse.urlsplit(url)
+        self.url, self.host, self.port, self.path = url, u.hostname, u.port, u.path
+        self.remote_ok = remote_ok   # пользователь согласился, что адрес не на этом компьютере
+        self._here, self._down = None, 0.0
+        # Сертификат https проверяет сама Windows: у Ollama в домашней сети он часто выдан своим центром из её хранилища.
+        self.tls = _windows_tls() if u.scheme == "https" else None
+        # Всегда напрямую: системный прокси Windows часто включён без исключения для 127.0.0.1, и urllib послал бы
+        # через него и локальные запросы.
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), *([urllib.request.HTTPSHandler(context=self.tls)] if self.tls else []))
+
+    def local(self):
+        """Адрес на этом компьютере? Проверяем по факту: к чужому адресу сокет не привязать."""
+        if self._here is None:
+            try:
+                infos = socket.getaddrinfo(self.host, 0, type=socket.SOCK_STREAM)
+                for family, _, _, _, where in infos:
+                    with socket.socket(family, socket.SOCK_STREAM) as s:
+                        s.bind(where)
+                self._here = bool(infos)
+            except (OSError, UnicodeError):
+                self._here = False
+        return self._here
+
+    def allowed(self):
+        """Адрес был на этом ПК, а теперь (сменилась сеть) ведёт на другой — без нового согласия туда не обращаемся."""
+        return self.remote_ok or self.local()
+
+    def port_open(self):
+        if not self.allowed():
+            return False
+        # На Windows отказ в соединении приходит только через ~2 с повторов SYN — быстрый пробный connect.
+        # Далёкому адресу нужно больше времени, поэтому неудачу пару секунд помним.
+        near = self.local()
+        if not near and time.time() - self._down < 2:
+            return False
+        try:
+            socket.create_connection((self.host, self.port), timeout=0.3 if near else 3).close()
+            return True
+        except (OSError, UnicodeError):
+            self._down = time.time()
+            return False
+
+    def open(self, req, timeout):
+        return self._opener.open(req, timeout=timeout)
+
+    def connection(self, timeout):
+        if self.tls:
+            return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self.tls)
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+
+def _windows_tls():
+    try:
+        import truststore
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def local_open(req, timeout):
+    return ADDR.open(req, timeout)
+
+
+def custom():
+    return ADDR.url != DEFAULT_URL
+
+
+def parse_address(text):
+    """«192.168.1.5», «localhost:11435», «https://ollama.home/ai/» → «http://192.168.1.5:11434» и т. п.; None — не адрес."""
+    text = str(text or "").strip().strip('"')
+    bare = "://" not in text
+    try:
+        u = urllib.parse.urlsplit("http://" + text if bare else text)
+        host, port = (u.hostname or "").rstrip("."), u.port
+        if ":" in host:
+            host = f"[{socket.inet_ntop(socket.AF_INET6, socket.inet_pton(socket.AF_INET6, host))}]"
+        else:
+            host = host.encode("idna").decode() if not host.isascii() else host
+            if not re.fullmatch(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*", host):
+                return None
+    except (ValueError, OSError):
+        return None
+    path = re.sub(r"(/(api|v1))?/*$", "", u.path)   # адрес часто копируют вместе с /api
+    if u.scheme not in ("http", "https") or "@" in u.netloc or u.query or u.fragment or port == 0 \
+            or not re.fullmatch(r"[\w.~%/-]*", path, re.A):
+        return None
+    if host == "0.0.0.0":   # так Ollama слушает все адреса; обращаться надо к своему
+        host = "127.0.0.1"
+    return f"{u.scheme}://{host}:{port or (11434 if bare else 443 if u.scheme == 'https' else 80)}{path}"
+
+
+def _probe(addr):
+    """Связь с Ollama по адресу: {"ok", "version", "models"} или {"ok": False, "error"}."""
+    try:
+        if not addr.port_open():
+            return {"ok": False, "error": "addr_down"}
+        version_ = ""
+        try:
+            version_ = json.load(addr.open(addr.url + "/api/version", 8)).get("version", "")
+        except urllib.error.HTTPError:
+            pass   # прокси может отдавать не всё; без списка моделей работать нельзя, без версии — можно
+        names = [m["name"] for m in json.load(addr.open(addr.url + "/api/tags", 15))["models"]]
+        return {"ok": True, "version": str(version_), "models": names}
+    except urllib.error.HTTPError as e:   # 502–504: прокси жив, а Ollama за ним нет
+        return {"ok": False, "error": f"{'addr_behind' if e.code in (502, 503, 504) else 'addr_not_ollama'}:{e}"}
+    except (ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException) as e:
+        return {"ok": False, "error": f"addr_not_ollama:{e.__class__.__name__}: {e}"}
+    except OSError as e:
+        return {"ok": False, "error": f"{'addr_cert' if _is_cert_error(e) else 'addr_down'}:{e}"}
+
+
+def check_address(text):
+    """Проверка без сохранения: {"ok", "url", "default", "local", "version", "models"}."""
+    import catalog
+    url = parse_address(text)
+    if not url:
+        return {"ok": False, "error": "addr_bad"}
+    if urllib.parse.urlsplit(url).hostname == "localhost":
+        # Одни программы слушают 127.0.0.1, другие ::1; с именем каждый запрос ждал бы отказа от лишнего адреса.
+        six = url.replace("localhost", "[::1]", 1)
+        url = url.replace("localhost", "127.0.0.1", 1)
+        if not DEMO and not Address(url).port_open() and Address(six).port_open():
+            url = six
+    addr = Address(url)
+    res = {"ok": True, "url": url, "default": url == DEFAULT_URL, "local": addr.local(), "version": "", "models": []}
+    got = {"ok": True, "version": _demo["latest"], "models": [m["id"] for m in _demo["models"]]} if DEMO else _probe(addr)
+    res["running"] = got["ok"]
+    if got["ok"] or not res["default"]:   # на обычном адресе Ollama запускаем мы сами — молчание там не ошибка
+        res.update(got)
+    res["models"] = [m for m in res["models"] if m != catalog.EMBED["id"]]
+    return res
+
+
+def set_address(text, remote_ok=False):
+    """Проверить и запомнить адрес. Не на этом компьютере — только с явным согласием (remote_ok)."""
+    global ADDR
+    res = check_address(text)
+    if not res["ok"]:
+        return res
+    if not res["local"] and not remote_ok:
+        return dict(res, ok=False, error="addr_remote")
+    if not (_job and _job.state == "running"):
+        # Прежняя Ollama видеопамять больше не занимает. Свою при этом не гасим до выхода: прокси может вести к ней.
+        _unload_used()
+        for p in _ps() if not DEMO and not custom() and _our_serve() else []:
+            unload(p.get("name", ""))
+    with _lock:
+        if _job and _job.state == "running":
+            return {"ok": False, "error": "busy"}
+        save_settings(ollama_url=None if res["default"] else res["url"], ollama_remote=not res["local"])
+        ADDR = Address(res["url"], remote_ok=not res["local"])
+        _serve["foreign"] = None if res["default"] else True
+        _used.clear()
+        _show_cache.clear()
+    return res
+
+
+def address_info():
+    return {"url": ADDR.url, "default_url": DEFAULT_URL, "custom": custom(), "local": ADDR.local(),
+            "host": ADDR.host, "error": "" if ADDR.allowed() else "addr_moved"}
+
+
+def not_running():
+    """Код ошибки «нет связи с Ollama»: свой адрес запускает не программа, и совет там другой."""
+    return ("addr_off" if ADDR.allowed() else "addr_moved") if custom() else "engine_not_running"
+
+
+_saved = settings()
+ADDR = Address(parse_address(_saved.get("ollama_url")) or DEFAULT_URL, bool(_saved.get("ollama_remote")))
 
 
 def _registry_engine_dir(field="InstallLocation"):
@@ -264,6 +433,8 @@ def paths():
 
 def set_models_dir(path, move):
     """Сменить папку моделей. move — перенести старые (задача с прогрессом), иначе просто переключить."""
+    if custom():
+        raise RuntimeError("addr_foreign")
     if move:
         return _start(lambda: Job(["move"], None, "move", target=path))
     if _job and _job.state == "running":
@@ -280,6 +451,8 @@ def set_models_dir(path, move):
 
 def set_engine_dir(path):
     """Ollama ещё нет — просто запоминаем папку; есть — переустанавливаем туда (модели не трогаем)."""
+    if custom():
+        raise RuntimeError("addr_foreign")
     if not status()["installed"]:
         save_settings(engine_dir=path)
         return True
@@ -373,16 +546,18 @@ def _our_serve():
     return pid if path.lower().endswith(SERVER) and now_born == born else None
 
 
-def kill_ollama():
+def kill_ollama(ours_only=False):
     """Остановить Ollama: нашу (serve с раннерами — они держат видеопамять) и всё, что запущено из папки движка
     (трей, сервер). Ollama из чужой папки — например, встроенную в другую программу — не трогаем.
+    ours_only — только запущенную нами: при своём адресе Ollama из папки движка — уже не наше дело.
     Под тем же замком, что и запуск: иначе идущий запуск оживит движок сразу после остановки.
     False — порт по-прежнему занят чужой Ollama."""
     with _start_lock:
         home, ours, procs = engine_dir(), _our_serve(), _processes()
+        port = Address(DEFAULT_URL)
         order = {}
         for pid, _, name in procs:
-            if pid == ours or (("ollama" in name or "llama" in name) and _inside(_proc_info(pid)[0] or "?:", home)):
+            if pid == ours or (not ours_only and ("ollama" in name or "llama" in name) and _inside(_proc_info(pid)[0] or "?:", home)):
                 order[pid] = 0 if name == TRAY else 1 if name == SERVER else 2
         grew = True
         while grew:   # потомки: раннеры модели
@@ -395,13 +570,15 @@ def kill_ollama():
         except OSError:
             pass
         end = time.time() + 5
-        while order and _port_open() and time.time() < end:
+        while order and port.port_open() and time.time() < end:
             time.sleep(0.2)
-        return not _port_open()
+        return not port.port_open()
 
 
 def stop_for_files():
     """Остановка перед работой с файлами моделей или движка: чужая Ollama может держать те же файлы."""
+    if custom():
+        raise RuntimeError("addr_foreign")
     if not kill_ollama():
         raise RuntimeError("foreign_ollama")
 
@@ -425,7 +602,7 @@ def unload(model):
     path, body = ("/api/embed", {"input": []}) if model == catalog.EMBED["id"] else ("/api/generate", {})
     try:
         if loaded(model):
-            local_open(urllib.request.Request(BASE + path, headers={"Content-Type": "application/json"},
+            local_open(urllib.request.Request(ADDR.url + path, headers={"Content-Type": "application/json"},
                                               data=json.dumps(dict(body, model=model, keep_alive=0)).encode()), timeout=10).read()
     except Exception:
         pass
@@ -444,27 +621,26 @@ def shutdown(wait=900):
             time.sleep(0.3)
     if DEMO:
         return
-    if _serve["foreign"]:
+    if custom() or _serve["foreign"]:
         _unload_used()
+        if custom() and _our_serve():   # запустили до смены адреса
+            kill_ollama(ours_only=True)
     else:
         kill_ollama()
 
 
 def _port_open():
-    # На Windows отказ в соединении приходит только через ~2 с повторов SYN — быстрый пробный connect.
-    try:
-        socket.create_connection(("127.0.0.1", PORT), timeout=0.3).close()
-        return True
-    except OSError:
-        return False
+    return ADDR.port_open()
 
 
 def api_up():
     if not _port_open():
         return False
     try:
-        local_open(BASE + "/api/version", timeout=1.5).read()
+        local_open(ADDR.url + "/api/version", timeout=1.5 if ADDR.local() else 6).read()
         return True
+    except urllib.error.HTTPError:   # прокси без /api/version
+        return custom() and bool(_probe(ADDR)["ok"])
     except Exception:
         return False
 
@@ -473,7 +649,7 @@ def status():
     if DEMO:
         return {"installed": _demo["engine"], "running": _demo["engine"]}
     up = api_up()
-    return {"installed": up or bool(find_exe()), "running": up}
+    return {"installed": up or custom() or bool(find_exe()), "running": up}
 
 
 _start_lock = threading.Lock()
@@ -484,6 +660,9 @@ def ensure_running(timeout=40, own=False):
     его намеренно остановила: при переносе он запустится со старой папкой, при установке — займёт файлы."""
     if DEMO:
         return True
+    if custom():
+        _serve["foreign"] = True
+        return api_up()
     if api_up():
         if _serve["foreign"] is None:
             _serve["foreign"] = _our_serve() is None
@@ -557,7 +736,7 @@ def _tags():
     if not _port_open():
         return []
     try:
-        return json.load(local_open(BASE + "/api/tags", timeout=5)).get("models", [])
+        return json.load(local_open(ADDR.url + "/api/tags", timeout=5)).get("models", [])
     except Exception:
         return []
 
@@ -593,7 +772,7 @@ def show(name, digest=""):
     key = (name, digest)
     if key not in _show_cache:
         try:
-            req = urllib.request.Request(BASE + "/api/show", data=json.dumps({"model": name}).encode(),
+            req = urllib.request.Request(ADDR.url + "/api/show", data=json.dumps({"model": name}).encode(),
                                          headers={"Content-Type": "application/json"})
             _show_cache[key] = json.load(local_open(req, timeout=10))
         except Exception:
@@ -603,14 +782,14 @@ def show(name, digest=""):
 
 def post(path, body, job=None, timeout=300):
     """Запрос к Ollama с ответом целиком. Отмена задачи обрывает и ожидание ответа."""
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+    conn = ADDR.connection(timeout)
     try:
         if not ensure_running(own=bool(job)):
-            raise RuntimeError("engine_not_running")
+            raise RuntimeError(not_running())
         if job:
             _check(job)
             job._resp = conn
-        conn.request("POST", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        conn.request("POST", ADDR.path + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
         resp = conn.getresponse()
         data = resp.read()
     except (OSError, http.client.HTTPException) as e:
@@ -636,7 +815,7 @@ def version():
     if not _port_open():
         return ""
     try:
-        return json.load(local_open(BASE + "/api/version", timeout=3)).get("version", "")
+        return json.load(local_open(ADDR.url + "/api/version", timeout=3)).get("version", "")
     except Exception:
         return ""
 
@@ -665,7 +844,7 @@ def model_info(name):
         return {"id": name, "size": m["size"], "params": "8.2B",
                 "quant": name.partition(":")[2] if name.startswith("hf.co/") else "Q4_K_M", "family": name.split(":")[0],
                 "ctx_max": 40960, "caps": _demo_caps(name),
-                "where": {"mode": "gpu", "vram_pct": 100, "ctx": 4096}, "version": version()}
+                "where": {"mode": "gpu", "vram_pct": 100, "ctx": 4096}, "version": version(), "ctx_cfg": ctx_config(name)}
     tag = next((m for m in _tags() if m["name"] == name), None)
     if not tag:
         return None
@@ -678,7 +857,7 @@ def model_info(name):
             "family": det.get("family", ""),
             "ctx_max": mi.get(f"{arch}.context_length") or (tag.get("details") or {}).get("context_length") or 0,
             "caps": catalog.caps_from_ollama(name, tag.get("capabilities") or sh.get("capabilities", [])),
-            "where": _where(loaded) if loaded else None, "version": version()}
+            "where": _where(loaded) if loaded else None, "version": version(), "ctx_cfg": ctx_config(name)}
 
 
 # ---------- длина контекста ----------
@@ -717,33 +896,115 @@ def estimate_tokens(messages):
     return int(n)
 
 
-def plan_ctx(name, hw, messages, think=False):
-    """num_ctx под диалог: {"ctx", "need", "over"}. Обычно — сколько помещается в видеопамять рядом с моделью;
-    длинному диалогу или файлу — больше, пока хватает памяти. over: "last" — не влезает само сообщение,
-    "history" — Ollama молча отбросит начало диалога, None — всё помещается."""
+CTX_MIN, CTX_MAX = 2048, 1 << 20   # границы своего значения; верхняя — если предел модели неизвестен
+CTX_OLLAMA = 4096                  # сколько Ollama берёт сама, когда num_ctx не задан нигде (на мощных видеокартах больше)
+
+
+def _ctx_facts(name):
+    """Что о модели нужно для контекста: (размер в ГиБ, размерности, предел модели или 0, num_ctx из Modelfile или 0)."""
+    if DEMO:
+        m = next((m for m in _demo["models"] if m["id"] == name), {"size": 5})
+        return m["size"], {"general.architecture": "d", "d.block_count": 36, "d.attention.head_count": 32,
+                           "d.attention.head_count_kv": 8, "d.embedding_length": 4096}, 40960, 32768
     tag = next((m for m in _tags() if m["name"] == name), {})
-    size = (tag.get("size") or 0) / 1024 ** 3
-    mi = show(name, tag.get("digest", "")).get("model_info") or {}
-    limit = int(mi.get(f"{mi.get('general.architecture', '')}.context_length") or 0) or CTX_STEPS[-1]
-    vram, ram = hw.get("vram_gb") or 0, hw.get("ram_gb") or 8
-    used = lambda c: size * 1.05 + 0.7 + _kv_gb(mi, c)   # noqa: E731
+    sh = show(name, tag.get("digest", ""))
+    mi = sh.get("model_info") or {}
+    declared = re.search(r"^num_ctx\s+(\d+)", sh.get("parameters") or "", re.M)
+    return ((tag.get("size") or 0) / 1024 ** 3, mi,
+            int(mi.get(f"{mi.get('general.architecture', '')}.context_length") or 0), int(declared[1]) if declared else 0)
+
+
+def _used_gb(size, mi, ctx):
+    return size * 1.05 + 0.7 + _kv_gb(mi, ctx)
+
+
+def ctx_choice(name):
+    """Выбор пользователя для модели: "auto", "file" (num_ctx из Modelfile) или число."""
+    v = (settings().get("ctx") or {}).get(name)
+    return v if v == "file" or (isinstance(v, int) and v > 0) else "auto"
+
+
+def ctx_config(name):
+    _, _, limit, declared = _ctx_facts(name)
+    v = ctx_choice(name)
+    return {"mode": v if isinstance(v, str) else "own", "value": v if isinstance(v, int) else 0, "file": declared,
+            "min": CTX_MIN, "max": limit or CTX_MAX}
+
+
+def set_ctx(name, value):
+    """value: "auto", "file" или число; слишком большое уменьшаем до предела модели — Ollama всё равно сделает так же."""
+    if value not in ("auto", "file"):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("ctx_bad") from None
+        if value < CTX_MIN:
+            raise ValueError("ctx_bad")
+        value = min(value, _ctx_facts(name)[2] or CTX_MAX)
+    with _lock:
+        data = dict(settings().get("ctx") or {})
+        data.pop(name, None)
+        if value != "auto":
+            data[name] = value
+        save_settings(ctx=data)
+
+
+def ctx_fit(name, hw, value):
+    """Поместится ли модель с таким контекстом: {"ctx", "need", "vram", "mode": gpu|mixed|cpu|no}. None — сказать нечего:
+    программа выбирает сама, num_ctx в Modelfile нет или модель работает на другом компьютере."""
+    size, mi, limit, declared = _ctx_facts(name)
+    ctx = declared if value == "file" else 0 if value == "auto" else int(value)
+    if not ctx or not size or not ADDR.local():
+        return None
+    ctx = min(ctx, limit or ctx)
+    vram, ram, need = hw.get("vram_gb") or 0, hw.get("ram_gb") or 8, _used_gb(size, mi, ctx)
+    mode = "gpu" if vram and need <= vram * 0.9 else "no" if need > vram * 0.9 + ram * (0.5 if vram else 0.7) else "mixed" if vram else "cpu"
+    return {"ctx": ctx, "need": round(need, 1), "vram": vram, "mode": mode}
+
+
+def _over(need, ctx, messages):
+    return None if need <= ctx else "last" if estimate_tokens(messages[-1:]) > ctx else "history"
+
+
+def loaded_ctx(name):
+    return next((p.get("context_length") or 0 for p in _ps() if name in (p.get("name"), p.get("model"))), 0)
+
+
+def plan_ctx(name, hw, messages, think=False):
+    """num_ctx под диалог: {"ctx", "need", "over", "options"}. Обычно — сколько помещается в видеопамять рядом с моделью;
+    длинному диалогу или файлу — больше, пока хватает памяти. over: "last" — не влезает само сообщение,
+    "history" — Ollama молча отбросит начало диалога, None — всё помещается. options — что передать Ollama.
+    Контекст задал пользователь (fixed) — берём его как есть; точный потом уточняет fix_plan()."""
+    size, mi, limit, declared = _ctx_facts(name)
+    need, choice = estimate_tokens(messages), ctx_choice(name)
+    if choice != "auto":
+        known = declared if choice == "file" else choice
+        ctx = min(known or CTX_OLLAMA, limit or CTX_MAX)
+        # num_ctx нигде не задан — настоящий узнаем только после загрузки, заранее об обрезке не пугаем.
+        return {"ctx": ctx, "need": need, "over": _over(need, ctx, messages) if known else None, "fixed": True,
+                "options": {} if choice == "file" else {"num_ctx": ctx}}
+    limit = limit or CTX_STEPS[-1]
+    vram, ram = (hw.get("vram_gb") or 0, hw.get("ram_gb") or 8) if ADDR.local() else (8, 16)   # чужое железо — средний ПК
+    used = lambda c: _used_gb(size, mi, c)   # noqa: E731
     on_gpu = [c for c in CTX_STEPS if vram and used(c) <= vram * 0.9]
     # Мимо видеокарты длинный контекст считается минутами — там потолок ниже.
     cap = CTX_STEPS[-1] if on_gpu else 32768 if vram else 16384
     room = [c for c in CTX_STEPS if c <= cap and used(c) <= vram * 0.9 + ram * 0.5]
     base = min(on_gpu[-1], 16384) if on_gpu else 8192 if ram >= 15 and 8192 in room else 4096
-    need = estimate_tokens(messages)
     want = need + (2048 if think else 1024)   # место для ответа
     top = max(room + on_gpu + [base])
     ctx = base if want <= base else next((c for c in CTX_STEPS if c >= want and c <= top), top)
     ctx = min(ctx, limit)
-    now = next((p.get("context_length") or 0 for p in _ps() if name in (p.get("name"), p.get("model"))), 0)
+    now = loaded_ctx(name)
     if now >= ctx and now <= max(top, ctx):
         ctx = now   # уже загружена с достаточным контекстом — не перезагружаем
-    over = None
-    if need > ctx:
-        over = "last" if estimate_tokens(messages[-1:]) > ctx else "history"
-    return {"ctx": ctx, "need": need, "over": over}
+    return {"ctx": ctx, "need": need, "over": _over(need, ctx, messages), "fixed": False, "options": {"num_ctx": ctx}}
+
+
+def fix_plan(plan, name, messages):
+    """Модель загружена — заданный пользователем контекст сверяем с настоящим."""
+    now = loaded_ctx(name) if plan["fixed"] else 0
+    return dict(plan, ctx=now, over=_over(plan["need"], now, messages)) if now else plan
 
 
 def was_cut(plan, line):
@@ -757,7 +1018,7 @@ def was_cut(plan, line):
 
 def _ps():
     try:
-        return json.load(local_open(BASE + "/api/ps", timeout=3)).get("models", []) if _port_open() else []
+        return json.load(local_open(ADDR.url + "/api/ps", timeout=3)).get("models", []) if _port_open() else []
     except Exception:
         return []
 
@@ -800,10 +1061,11 @@ def registry_digest(name):
 
 def check_updates():
     cur = version()
-    res = {"engine": {"current": cur, "latest": "", "available": False}, "models": {}}
+    res = {"engine": {"current": cur, "latest": "", "available": False, "foreign": custom()}, "models": {}}
     try:
-        latest = latest_version()
-        res["engine"].update(latest=latest, available=bool(cur and latest and _ver(latest) > _ver(cur)))
+        if not custom():   # чужую Ollama обновляет её хозяин
+            latest = latest_version()
+            res["engine"].update(latest=latest, available=bool(cur and latest and _ver(latest) > _ver(cur)))
     except Exception as e:  # noqa: BLE001
         res["engine"]["error"] = str(e)
     for m in models():
@@ -830,7 +1092,7 @@ def delete_model(name):
         while loaded(name) and time.time() < end:
             time.sleep(0.2)
         time.sleep(1.5)   # раннер отпускает файл чуть позже, чем модель пропадает из /api/ps
-    req = urllib.request.Request(BASE + "/api/delete", method="DELETE",
+    req = urllib.request.Request(ADDR.url + "/api/delete", method="DELETE",
                                  data=json.dumps({"name": name}).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
@@ -909,6 +1171,8 @@ def start_setup(model):
 
 def start_update(model=None):
     """Без model — обновить Ollama тем же установщиком; с model — повторный pull (качаются только изменённые слои)."""
+    if not model and custom():
+        return False
     return _start(lambda: Job(["model"] if model else ["engine"], model, "update"))
 
 
@@ -1014,7 +1278,7 @@ def _run(job):
         if "model" in job.steps:
             job.begin("model", "start")
             if not ensure_running(own=True):
-                raise RuntimeError("engine_not_running")
+                raise RuntimeError(not_running())
             _with_retries(job, lambda: _pull(job))
         _check(job)
         if job.work:
@@ -1030,7 +1294,9 @@ def _install_engine(job, update=False):
     # Своя папка: при переносе — job.target, при первой установке — из настроек; обычное обновление — на месте.
     old = engine_dir() if job.target else None
     known = {_norm(d) for d in (DEFAULT_ENGINE_DIR, _registry_engine_dir(), settings().get("engine_dir")) if d}
-    target =job.target or (None if update else settings().get("engine_dir"))
+    target = job.target or (None if update else settings().get("engine_dir"))
+    if custom():
+        raise RuntimeError("addr_foreign")
     job.begin("engine", "download")
     if DEMO:
         total = 1100 * 1024 ** 2
@@ -1237,7 +1503,7 @@ _archs = {}   # путь к libllama.dll → (время изменения, с�
 def knows_arch(arch):
     """Запустит ли установленная Ollama модель такой архитектуры? Имена архитектур лежат в её libllama.dll строками.
     None — проверить не по чему (Ollama нет или она устроена иначе)."""
-    if DEMO or not find_exe():
+    if DEMO or custom() or not find_exe():
         return None
     path = os.path.join(engine_dir(), "lib", "ollama", "libllama.dll")
     try:
@@ -1266,7 +1532,7 @@ def _preload_small(name):
                 continue
             url = f"{HF_REGISTRY}/v2/{repo}/blobs/{layer['digest']}"
             body = _urlopen(urllib.request.Request(url, headers=UA), 15).read()
-            local_open(urllib.request.Request(f"{BASE}/api/blobs/{layer['digest']}", data=body, method="POST"), timeout=15).read()
+            local_open(urllib.request.Request(f"{ADDR.url}/api/blobs/{layer['digest']}", data=body, method="POST"), timeout=15).read()
     except Exception:
         pass
 
@@ -1291,11 +1557,11 @@ def _pull(job):
         return
     _sync_proxy()
     if not ensure_running(own=True):   # и после сбоя: движок мог упасть или перезапускается с новым прокси
-        raise RuntimeError("engine_not_running")
+        raise RuntimeError(not_running())
     if job.model.split("/")[0] in HF_HOSTS:
         _preload_small(job.model)
         _check(job)
-    req = urllib.request.Request(BASE + "/api/pull", headers={"Content-Type": "application/json"},
+    req = urllib.request.Request(ADDR.url + "/api/pull", headers={"Content-Type": "application/json"},
                                  data=json.dumps({"name": job.model, "stream": True}).encode())
     # Пока Ollama считает sha256 большого слоя, строк нет минутами (особенно на HDD).
     try:
@@ -1366,14 +1632,14 @@ def uninstall_info():
     m = models_dir()
     count, gb = (len(_demo["models"]), round(sum(x["size"] for x in _demo["models"]), 2)) if DEMO else models_usage(m)
     return {"models": {"path": m, "count": count, "gb": gb},
-            "engine": {"path": engine_dir(), "installed": status()["installed"]},
+            "engine": {"path": engine_dir(), "installed": status()["installed"]}, "foreign": custom(),
             "app": {"data": DATA_DIR, "exe": _app_exe()}}
 
 
 def start_uninstall(parts):
     """Полное удаление: parts — что удалять из UNINSTALL_PARTS. Идущую задачу отменяем и ждём её конца."""
     global _job
-    parts = [p for p in UNINSTALL_PARTS if p in parts]
+    parts = [p for p in UNINSTALL_PARTS if p in parts and (p == "app" or not custom())]
     if not parts:
         return False
     with _lock:
@@ -1445,7 +1711,10 @@ def _uninstall(job):
             job.begin("u_app", "cleanup")
             time.sleep(0.8)
         return
-    stop_for_files()
+    if custom():   # удаляется только программа: чужая Ollama и её модели остаются
+        kill_ollama(ours_only=True)
+    else:
+        stop_for_files()
     mdir, edir = models_dir(), engine_dir()
     if "models" in parts:
         # Только служебные папки Ollama; чужие файлы в папке моделей остаются.

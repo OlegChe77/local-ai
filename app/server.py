@@ -53,8 +53,13 @@ def get_hw(refresh=False):
 def pc():
     """Железо, место и наличие Ollama — для оценки моделей с Hugging Face."""
     paths = engine.paths()
-    return hf.PC(dict(get_hw(), disk_free_gb=paths["models"]["free_gb"]), engine.status()["installed"],
+    return hf.PC(dict(get_hw(), disk_free_gb=free_gb(paths)), engine.status()["installed"],
                  None if paths["same_drive"] else paths["engine"]["free_gb"])
+
+
+def free_gb(paths):
+    """Место под модели; на другом компьютере мы его не знаем и не мешаем."""
+    return paths["models"]["free_gb"] if engine.ADDR.local() else 1e6
 
 
 def build_state(refresh=False):
@@ -66,8 +71,9 @@ def build_state(refresh=False):
         "hw": info,
         "engine": eng,
         "paths": paths,
+        "address": engine.address_info(),
         "installed": [dict(m, mode=catalog.rate(m, info)) for m in engine.models()],
-        "models": catalog.recommend(info, eng["installed"],
+        "models": catalog.recommend(dict(info, disk_free_gb=free_gb(paths)), eng["installed"],
                                     None if paths["same_drive"] else paths["engine"]["free_gb"]),
         "demo": engine.DEMO,
         "version": engine.APP_VERSION,
@@ -123,6 +129,12 @@ class Handler(BaseHTTPRequestHandler):
             name = urllib.parse.parse_qs(query).get("name", [""])[0]
             info = engine.model_info(name)
             return self._json(info or {"error": "not_found"}, 200 if info else 404)
+        if path == "/api/ctx":
+            q = urllib.parse.parse_qs(query)
+            try:
+                return self._json({"fit": engine.ctx_fit(q.get("name", [""])[0], get_hw(), q.get("value", ["auto"])[0])})
+            except ValueError:
+                return self._json({"fit": None})
         if path == "/api/updates":
             # Сеть (GitHub, реестр Ollama) — не чаще раза в час, если не попросили явно.
             if "force" in query or not _updates["data"] or time.time() - _updates["t"] > UPDATES_TTL:
@@ -176,12 +188,27 @@ class Handler(BaseHTTPRequestHandler):
             model = data.get("model")
             if model and model not in {m["id"] for m in engine.models()}:
                 return self._json({"error": "unknown_model"}, 400)
+            if not model and engine.custom():
+                return self._json({"error": "addr_foreign"})
             _updates["data"] = None
             return self._json({"started": engine.start_update(model)})
+        if self.path in ("/api/address/check", "/api/address"):
+            if self.path == "/api/address/check":
+                return self._json(engine.check_address(data.get("url", "")))
+            _updates["data"] = None
+            return self._json(engine.set_address(data.get("url") or engine.DEFAULT_URL, bool(data.get("remote_ok"))))
+        if self.path == "/api/ctx":
+            try:
+                engine.set_ctx(data.get("model", ""), data.get("value"))
+            except (ValueError, OSError) as e:
+                return self._json({"ok": False, "error": str(e)})
+            return self._json({"ok": True, "ctx_cfg": engine.ctx_config(data.get("model", ""))})
         if self.path in ("/api/paths/check", "/api/paths"):
             kind = data.get("kind")
             if kind not in ("engine", "models"):
                 return self._json({"error": "bad_kind"}, 400)
+            if engine.custom():
+                return self._json({"ok": False, "error": "addr_foreign"})
             chk = engine.check_dir(kind, data.get("path", ""))
             if self.path == "/api/paths/check" or not chk["ok"]:
                 return self._json(chk)
@@ -298,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
             if ask_docs or not engine.loaded(model):
                 emit({"status": "search" if ask_docs else "loading"})
             if not engine.ensure_running():
-                return emit({"error": "engine_not_running"})
+                return emit({"error": engine.not_running()})
             caps = engine.caps(model)
             messages = data.get("messages", [])
             if "vision" not in caps:
@@ -311,14 +338,24 @@ class Handler(BaseHTTPRequestHandler):
             if "think" in caps:
                 body["think"] = bool(data.get("think"))
             plan = engine.plan_ctx(model, get_hw(), messages, body.get("think", False))
-            body["options"] = {"num_ctx": plan["ctx"]}
-            if plan["over"]:   # Ollama обрезает диалог молча — предупреждаем
-                emit({"warn": plan["over"], "ctx": plan["ctx"], "need": plan["need"]})
+            if plan["options"]:
+                body["options"] = plan["options"]
+
+            def warn():   # Ollama обрезает диалог молча — предупреждаем
+                if plan["over"]:
+                    emit({"warn": plan["over"], "ctx": plan["ctx"], "need": plan["need"]})
+            warn()
+            if engine.loaded_ctx(model) not in (0, plan["ctx"]):
+                emit({"status": "loading"})   # другой контекст — Ollama загрузит модель заново
             engine.note_use(model)
-            req = urllib.request.Request(engine.BASE + "/api/chat", data=json.dumps(body).encode(),
+            req = urllib.request.Request(engine.ADDR.url + "/api/chat", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
             with engine.local_open(req, timeout=600) as resp:
-                for line in resp:
+                for n, line in enumerate(resp):
+                    if n == 0 and plan["fixed"]:
+                        before, plan = plan["over"], engine.fix_plan(plan, model, messages)
+                        if plan["over"] != before:
+                            warn()
                     chunk(line)
                     if engine.was_cut(plan, line):
                         emit({"warn": "last", "ctx": plan["ctx"], "need": max(plan["need"], plan["ctx"] + 1)})
