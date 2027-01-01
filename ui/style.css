@@ -119,17 +119,45 @@ main { flex: 1; min-height: 0; position: relative; }
 /* чат */
 .view.chat { display: grid; grid-template-columns: 250px 1fr; padding: 0; overflow: hidden; }
 .side { border-right: 1px solid var(--line); background: var(--panel); padding: 14px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
-.side-title { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-top: 6px; }
+.side-title { display: flex; align-items: center; justify-content: space-between; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-top: 6px; }
+.side-title .row-act { margin: -4px 0; }
 .chat-list { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 3px; min-height: 60px; }
 .side-stats { border: 1px solid var(--line); border-radius: 12px; background: var(--panel-2); padding: 10px 12px; font-size: 12.5px; display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; cursor: pointer; }
 .side-stats .ttl { grid-column: 1 / -1; font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-stats span { color: var(--muted); } .side-stats b { font-weight: 600; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-stats small { grid-column: 1 / -1; color: var(--muted); text-align: right; margin-top: -3px; }
 .side-btn { display: flex; align-items: center; justify-content: center; gap: 8px; }
-.chat-item { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 10px; cursor: pointer; border: 1px solid transparent; }
-.chat-item span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.chat-item { display: flex; align-items: center; flex: none; padding-right: 6px; border-radius: 10px; cursor: pointer; border: 1px solid transparent; }
+.row-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 8px 4px 8px 10px; border: 0; background: none; text-align: left; border-radius: 9px; }
+.row-main span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.row-main:focus-visible, .row-act:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.row-act { flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--muted); }
+.row-act:hover { color: var(--text); background: var(--panel-2); } .row-act[data-part="del"]:hover { color: var(--bad); }
 .chat-item:hover { background: var(--panel-2); } .chat-item.on { background: var(--panel-2); border-color: var(--line); }
-.chat-item button { background: none; border: 0; color: var(--muted); opacity: 0; padding: 0 4px; } .chat-item:hover button { opacity: 1; } .chat-item button:hover { color: var(--bad); }
+/* кнопки строки — по наведению и при ходьбе с клавиатуры; в остальное время место отдано названию */
+.chat-item { position: relative; } .chat-item .row-act { display: none; }
+/* строка, где стоит Tab: кнопки прозрачны, но на месте — с display: none фокус с названия на них не перешёл бы */
+.chat-item:has([tabindex="0"]) .row-act { display: grid; position: absolute; right: 6px; opacity: 0; pointer-events: none; }
+.chat-item:hover .row-act, .chat-item.menu-on .row-act, .chat-item:has(:focus-visible) .row-act { display: grid; position: static; opacity: 1; pointer-events: auto; }
+.dragging .chat-item .row-act { display: none; } .dragging, .dragging * { cursor: grabbing !important; }
+/* группы */
+.grp { display: flex; flex-direction: column; gap: 3px; flex: none; border-radius: 10px; } .grp.drop { background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--accent); }
+.grp-head .row-main { padding-left: 6px; } .grp-head .row-main span { flex: 0 1 auto; font-weight: 600; } .grp-head small { color: var(--muted); font-size: 12px; }
+.grp-head svg { flex: none; color: var(--muted); transition: transform .15s; } .grp-head [aria-expanded="true"] svg { transform: rotate(90deg); }
+.grp-head.has .row-main span { color: var(--accent); }
+.grp-body { display: flex; flex-direction: column; gap: 3px; margin-left: 11px; padding-left: 5px; border-left: 1px solid var(--line); }
+.grp-body p { margin: 0; padding: 4px 10px; font-size: 12.5px; }
+.free-title { padding: 6px 6px 2px; font-size: 12px; color: var(--muted); }
+.chat-item.edit { padding: 3px; cursor: default; } .chat-item.edit .pinput { font: inherit; font-size: 14px; }
+.cmenu { position: fixed; z-index: 60; min-width: 190px; max-width: 270px; max-height: min(420px, calc(100vh - 16px)); overflow: auto; padding: 5px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); box-shadow: var(--shadow); user-select: none; }
+:root[data-theme="light"] .cmenu { background: #fff; }
+.cmenu button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px; border: 0; border-radius: 8px; background: none; text-align: left; font-size: 13.5px; }
+.cmenu button span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .cmenu i { font-style: normal; color: var(--accent); }
+.cmenu button:hover, .cmenu button:focus { background: var(--panel-2); outline: 0; } .cmenu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cmenu .danger { color: var(--bad); } .cmenu [aria-disabled="true"] { opacity: .45; cursor: default; }
+.cm-head { padding: 5px 10px 3px; font-size: 12px; color: var(--muted); } .cm-head:empty { height: 1px; margin: 5px; padding: 0; background: var(--line); }
+.drag-ghost { position: fixed; left: 0; top: 0; z-index: 70; max-width: 220px; padding: 6px 12px; border: 1px solid var(--accent); border-radius: 10px; background: var(--bg); box-shadow: var(--shadow); font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
+#cTitle, #cText { overflow-wrap: anywhere; }
 .conv { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .messages { flex: 1; overflow: auto; padding: 24px 24px 8px; scroll-behavior: smooth; }
 .msg { max-width: 820px; margin: 0 auto 18px; display: flex; gap: 12px; }
@@ -271,6 +299,8 @@ details.think summary { cursor: pointer; font-weight: 600; }
 .skips summary { cursor: pointer; font-weight: 600; } .skips ul { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; max-height: 220px; overflow: auto; }
 .skips li { font-size: 13px; overflow-wrap: anywhere; } .skips li small { display: block; color: var(--muted); }
 @media (max-height: 640px) { .side { gap: 7px; padding: 10px 14px; } .side .btn.wide { padding: 6px 14px; } .side-title { margin-top: 0; } }
+/* низкое окно: с группами списку нужно место, цифры о модели остаются в окне «О модели» (щелчок по блоку) */
+@media (max-height: 640px) { .side:has(.grp) .side-stats { padding: 6px 12px; } .side:has(.grp) .side-stats > :not(.ttl) { display: none; } }
 /* модели: вкладки и Hugging Face */
 .tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); align-self: flex-start; flex: none; }
 .tabs button { background: none; border: 0; border-radius: 9px; padding: 7px 16px; font-weight: 600; font-size: 13.5px; color: var(--muted); }

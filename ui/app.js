@@ -17,7 +17,7 @@ const S = {
   lang: store.get('lang', (navigator.language || 'ru').toLowerCase().startsWith('ru') ? 'ru' : 'en'),
   theme: store.get('theme', matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
   view: 'scan', st: null, sel: null, model: store.get('model', null),
-  chats: [], chat: store.get('chat', null), think: store.get('think', false),
+  chats: [], groups: [], of: {}, gEdit: null, chat: store.get('chat', null), think: store.get('think', false),
   streaming: null, job: null, poll: null, jobTried: null,
   upd: null, updBusy: false, pending: [], pendingFiles: [],
   stat: null, statFor: null, speed: store.get('speed', {}), pcBusy: false,
@@ -80,6 +80,7 @@ function applyLang() {
   $('#helpBtn').title = t('helpTip');
   $('#contactBtn').title = t('contactTip');
   $('#themeBtn').title = t('theme');
+  $('#newGroupBtn').title = t('grpNew'); $('#newGroupBtn').setAttribute('aria-label', t('grpNew'));
   renderVersion(); renderMode(); renderAppUpdate(); render();
 }
 function renderVersion() {
@@ -992,7 +993,7 @@ function queueChat(path, body) {
     const r = await (await api(path, JSON.parse(data))).json();
     if (!r.ok) throw new Error(r.error);
     saveFailed = false;
-  }).catch(() => { if (!saveFailed) renderAttach(t('saveErr')); saveFailed = true; });
+  }).catch(() => { if (!saveFailed) renderAttach(t(path.endsWith('groups') ? 'grpSaveErr' : 'saveErr')); saveFailed = true; });
   return saveQueue;
 }
 function saveChat(c) {
@@ -1002,6 +1003,7 @@ function saveChat(c) {
 }
 async function loadChats() {
   S.chats = await getJSON('/api/chats');
+  const g = await getJSON('/api/chats/groups'); S.groups = g.groups; S.of = g.of;
   // Версия 1.0 держала чаты в localStorage — переносим. Убираем оттуда, только когда программа записала все.
   const old = store.get('chats', null);
   if (!Array.isArray(old)) return;
@@ -1018,11 +1020,13 @@ async function loadChats() {
   S.chats.sort((x, y) => (y.created || 0) - (x.created || 0));
   if (ok) localStorage.removeItem('chats');
 }
-function newChat() {
+// gid — группа, в которой открыть чат; пустой текущий чат не плодим, а переносим.
+function newChat(gid = null) {
   const c = curChat();
-  if (c && !c.messages.length) return;
+  if (c && !c.messages.length) return setGroup(c.id, gid);
   const now = Date.now(), n = { id: now.toString(36), created: now, title: t('newChat'), messages: [] };
-  S.chats = S.chats.filter((x) => x.messages.length);
+  S.chats = S.chats.filter((x) => x.messages.length || void delete S.of[x.id]);
+  if (gid) S.of[n.id] = gid;
   S.chats.unshift(n); S.chat = n.id; store.set('chat', S.chat);
 }
 function ensureModel() {
@@ -1040,23 +1044,260 @@ function renderChat() {
   renderSideStats();
   renderTools(caps); renderMode();
   if (!caps.includes('vision') && S.pending.length) { S.pending = []; renderAttach(); }
-  $('#chatList').innerHTML = S.chats.map((c) => `<div class="chat-item ${c.id === S.chat ? 'on' : ''}" data-id="${c.id}">
-    <span>${esc(c.title)}</span><button title="${t('deleteChat')}" data-del="${c.id}">✕</button></div>`).join('');
-  $('#chatList').querySelectorAll('.chat-item').forEach((el) => {
-    el.onclick = () => { if (S.streaming) return; S.chat = el.dataset.id; store.set('chat', S.chat); renderChat(); };
-  });
-  $('#chatList').querySelectorAll('[data-del]').forEach((b) => {
-    b.onclick = (e) => {
-      e.stopPropagation(); if (S.streaming) return;
-      S.chats = S.chats.filter((c) => c.id !== b.dataset.del);
-      if (S.chat === b.dataset.del) S.chat = null;
-      if (!S.chats.length) newChat(); else if (!S.chat) S.chat = S.chats[0].id;
-      queueChat('/api/chats/delete', { id: b.dataset.del });
-      store.set('chat', S.chat); renderChat();
-    };
-  });
+  renderChatList();
   renderMessages();
 }
+
+/* ---------- список чатов и группы ---------- */
+// Группы — отдельно от чатов (S.groups, S.of: чат → группа): сохранение чата во время ответа их не касается.
+const NAME_MAX = 60;
+const groupById = (id) => S.groups.find((g) => g.id === id);
+const saveGroups = () => queueChat('/api/chats/groups', { groups: S.groups, of: S.of });
+function setGroup(cid, gid) {
+  if ((S.of[cid] || null) === (gid || null)) return;
+  if (gid) S.of[cid] = gid; else delete S.of[cid];
+  saveGroups();
+}
+function toggleGroup(g, collapsed = !g.collapsed) {
+  if (g.collapsed === collapsed) return;
+  g.collapsed = collapsed; saveGroups();
+}
+
+let listBusy = false, shownChat = null, rowKey = '';
+function renderChatList() {
+  const list = $('#chatList'), act = document.activeElement, was = list.contains(act) ? act : null;
+  const key = was?.closest('[data-key]')?.dataset.key, part = was?.dataset.part;
+  const caret = was?.matches('input') ? [was.selectionStart, was.selectionEnd] : null;
+  const by = new Map(S.groups.map((g) => [g.id, []])), free = [];
+  S.chats.forEach((c) => (by.get(S.of[c.id]) || free).push(c));
+  const edit = (key) => `<div class="chat-item edit" data-key="${key}"><input class="pinput" data-part="name" maxlength="${NAME_MAX}" value="${esc(S.gEdit.text)}" placeholder="${esc(t('grpName'))}" aria-label="${esc(t('grpName'))}" spellcheck="false"></div>`;
+  const tool = (part, tip, label) => `<button type="button" class="row-act" data-part="${part}" title="${esc(tip)}" aria-label="${esc(tip)}"${part === 'menu' ? ' aria-haspopup="menu"' : ''}>${label}</button>`;
+  const chat = (c) => `<div class="chat-item ${c.id === S.chat ? 'on' : ''}" data-key="c:${c.id}">
+    <button type="button" class="row-main" data-part="main" tabindex="-1" title="${esc(c.title)}"${c.id === S.chat ? ' aria-current="true"' : ''}><span>${esc(c.title)}</span></button>${tool('menu', t('chatMenu'), '⋯')}${tool('del', t('deleteChat'), '✕')}</div>`;
+  const group = (g) => {
+    const own = by.get(g.id), has = g.collapsed && own.some((c) => c.id === S.chat);
+    const head = S.gEdit?.id === g.id ? edit('g:' + g.id) : `<div class="chat-item grp-head ${has ? 'has' : ''}" data-key="g:${g.id}">
+      <button type="button" class="row-main" data-part="main" tabindex="-1" title="${esc(g.name)}" aria-expanded="${!g.collapsed}"><svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.500" stroke-linecap="round" stroke-linejoin="round"/></svg><span>${esc(g.name)}</span><small>${own.length || ''}</small></button>${tool('add', t('grpNewChat'), '＋')}${tool('menu', t('grpMenu'), '⋯')}</div>`;
+    return `<div class="grp" data-drop="${g.id}">${head}${g.collapsed ? '' : `<div class="grp-body">${own.map(chat).join('') || `<p class="muted">${t('grpEmpty')}</p>`}</div>`}</div>`;
+  };
+  listBusy = true;   // удаление поля ввода из страницы вызывает blur — это не «закончили ввод»
+  list.innerHTML = (S.gEdit && !S.gEdit.id ? edit('g:') : '') + S.groups.map(group).join('')
+    + (S.groups.length ? `<div class="grp free" data-drop=""><div class="free-title">${t('noGroup')}</div>${free.map(chat).join('')}</div>` : free.map(chat).join(''));
+  listBusy = false;
+  const rows = [...list.querySelectorAll('.row-main')], rowOf = (k) => rows.find((b) => b.parentElement.dataset.key === k);
+  // В список попадают одним Tab, дальше — стрелками.
+  const tab = rowOf(rowKey) || rowOf('c:' + S.chat) || rows[0];
+  if (tab) tab.tabIndex = 0;
+  if (was) {
+    const row = list.querySelector(`[data-key="${key}"]`), el = row?.querySelector(`[data-part="${part}"]`) || row?.querySelector('.row-main') || tab;
+    el?.focus({ preventScroll: true });
+    if (caret && el?.matches('input')) el.setSelectionRange(...caret);
+  }
+  if (shownChat !== S.chat) { shownChat = S.chat; list.querySelector('.chat-item.on')?.scrollIntoView({ block: 'nearest', behavior: 'instant' }); }
+}
+function focusRow(key, part = 'main') {
+  const row = $('#chatList').querySelector(`[data-key="${key}"]`);
+  (row?.querySelector(`[data-part="${part}"]`) || $('#chatList').querySelector('.row-main[tabindex="0"]'))?.focus();
+}
+
+function openChat(id) {
+  if (S.streaming) return;
+  S.chat = id; store.set('chat', S.chat); renderChat();
+}
+function dropChats(ids) {
+  S.chats = S.chats.filter((c) => !ids.includes(c.id));
+  ids.forEach((id) => { queueChat('/api/chats/delete', { id }); });
+  if (ids.filter((id) => S.of[id] && delete S.of[id]).length) saveGroups();
+  if (!S.chats.length) newChat(); else if (!curChat()) S.chat = S.chats[0].id;
+  store.set('chat', S.chat);
+}
+function newChatIn(g) {
+  if (S.streaming) return;
+  g.collapsed = false; newChat(g.id); saveGroups(); renderChat(); $('#input').focus();
+}
+
+// Имя группы вводится прямо в списке. id нет — группа новая, chat — чат, который сразу в неё перенести.
+function editGroup(id, chat) {
+  endEdit(S.gEdit, true);
+  S.gEdit = { id, chat, text: id ? groupById(id).name : '' };
+  renderChatList();
+  const inp = $('#chatList input'); inp.scrollIntoView({ block: 'nearest' }); inp.focus(); inp.select();
+}
+function endEdit(e, ok) {
+  if (!e || S.gEdit !== e) return;
+  S.gEdit = null;
+  const name = e.text.replace(/\s+/g, ' ').trim(), g = groupById(e.id);
+  if (ok && name && name !== g?.name) {
+    if (g) g.name = name;
+    else {
+      e.id = Date.now().toString(36);
+      S.groups.unshift({ id: e.id, name, collapsed: false });
+      if (e.chat && S.chats.some((c) => c.id === e.chat)) S.of[e.chat] = e.id;
+    }
+    saveGroups();
+  }
+  renderChatList();
+}
+async function deleteGroup(g, withChats) {
+  const own = () => S.chats.filter((c) => S.of[c.id] === g.id), n = own().filter((c) => c.messages.length).length;
+  if (n && !(await confirmDlg(t(withChats ? 'grpDelAllTitle' : 'grpDelTitle'), t(withChats ? 'grpDelAllText' : 'grpDelText', { name: g.name, n }),
+    { yes: t(withChats ? 'grpDelAllYes' : 'grpDelYes'), no: t('cancel'), danger: withChats }))) return focusRow('g:' + g.id);
+  if (withChats && S.streaming) return;
+  const ids = own().map((c) => c.id);
+  S.groups = S.groups.filter((x) => x !== g);
+  if (!withChats) ids.forEach((id) => { delete S.of[id]; });
+  saveGroups();
+  if (withChats) { dropChats(ids); renderChat(); } else renderChatList();   // без чатов можно и во время ответа: сообщения не трогаем
+  focusRow('');
+}
+
+/* меню чата и группы */
+let menuEnd = null;
+function closeMenu(back) { const f = menuEnd; menuEnd = null; f?.(back); }
+// items: {label, act, icon, danger, off, on} или {head}; at — куда поставить, key — строка списка, которой вернуть фокус.
+function openMenu(items, at, key) {
+  closeMenu();
+  const m = document.createElement('div'), row = $('#chatList').querySelector(`[data-key="${key}"]`);
+  m.className = 'cmenu'; m.setAttribute('role', 'menu');
+  m.innerHTML = items.map((x, i) => (x.head !== undefined ? `<div class="cm-head">${esc(x.head)}</div>`
+    : `<button type="button" role="${x.on === undefined ? 'menuitem' : 'menuitemradio'}" ${x.on === undefined ? '' : `aria-checked="${x.on}"`} class="${x.danger ? 'danger' : ''}" data-i="${i}" tabindex="-1" aria-disabled="${!!x.off}" title="${esc(x.off || x.label)}"><span>${esc(x.label)}</span>${x.on ? '<i>✓</i>' : ''}</button>`)).join('');
+  document.body.append(m); row?.classList.add('menu-on');
+  const w = m.offsetWidth, h = m.offsetHeight;
+  m.style.left = `${Math.max(8, Math.min(at.x, innerWidth - w - 8))}px`;
+  m.style.top = `${Math.max(8, at.y + h + 8 > innerHeight && at.top !== undefined && at.top - h > 8 ? at.top - h : Math.min(at.y, innerHeight - h - 8))}px`;
+  const btns = [...m.querySelectorAll('button')], away = (e) => { if (!m.contains(e.target)) closeMenu(); }, gone = () => closeMenu();
+  const run = (b) => { const x = items[b.dataset.i]; if (x.off) return; closeMenu(true); x.act(); };
+  m.onclick = (e) => { const b = e.target.closest('button'); if (b) run(b); };
+  m.oncontextmenu = (e) => e.preventDefault();
+  m.onkeydown = (e) => {
+    const i = btns.indexOf(document.activeElement), go = { ArrowDown: i + 1, ArrowUp: i < 0 ? -1 : i - 1, Home: 0, End: -1 }[e.key];
+    if (go !== undefined) btns.at(go % btns.length).focus();
+    else if (e.key === 'Escape' || e.key === 'Tab') closeMenu(true);
+    else return;
+    e.preventDefault(); e.stopPropagation();
+  };
+  addEventListener('pointerdown', away, true); addEventListener('blur', gone); addEventListener('resize', gone); $('#chatList').addEventListener('scroll', gone);
+  menuEnd = (back) => {
+    m.remove(); $('#chatList').querySelector('.menu-on')?.classList.remove('menu-on');
+    removeEventListener('pointerdown', away, true); removeEventListener('blur', gone); removeEventListener('resize', gone); $('#chatList').removeEventListener('scroll', gone);
+    if (back) focusRow(key);
+  };
+  btns[0].focus();
+}
+function rowMenu(key, at) {
+  const [kind, id] = key.split(':'), wait = S.streaming ? t('grpWait') : '';
+  if (kind === 'g') {
+    const g = groupById(id), full = S.chats.some((c) => S.of[c.id] === id && c.messages.length);
+    return openMenu([{ label: t('grpNewChat'), off: wait, act: () => newChatIn(g) }, { label: t('grpRename'), act: () => editGroup(id) },
+      { label: t(full ? 'grpDelKeep' : 'grpDel'), act: () => deleteGroup(g, false) },
+      ...(full ? [{ label: t('grpDelAll'), danger: true, off: wait, act: () => deleteGroup(g, true) }] : [])], at, key);
+  }
+  const cur = groupById(S.of[id])?.id || null, move = (gid) => { setGroup(id, gid); renderChatList(); };
+  openMenu([{ head: t('grpMove') }, ...S.groups.map((g) => ({ label: g.name, on: g.id === cur, act: () => move(g.id) })),
+    ...(S.groups.length ? [{ label: t('noGroup'), on: !cur, act: () => move(null) }] : []),
+    { label: t('grpNewDots'), act: () => editGroup(null, id) }, { head: '' },
+    { label: t('deleteChat'), danger: true, off: wait, act: () => { dropChats([id]); renderChat(); } }], at, key);
+}
+
+/* события списка — одни на весь список: его содержимое часто перерисовывается */
+function bindChatList() {
+  const list = $('#chatList');
+  let drag = null, pressed = false;
+  addEventListener('pointerdown', () => { pressed = true; }, true);
+  addEventListener('pointerup', () => { pressed = false; }, true);
+  addEventListener('pointercancel', () => { pressed = false; }, true);
+  $('#newGroupBtn').onclick = () => editGroup(null);
+  list.onclick = (e) => {
+    const row = e.target.closest('[data-key]'), part = e.target.closest('[data-part]')?.dataset.part || 'main';
+    if (!row || part === 'name' || row.classList.contains('edit') || drag?.on) return;
+    const key = row.dataset.key, [kind, id] = key.split(':');
+    if (part === 'menu') { const r = e.target.getBoundingClientRect(); return rowMenu(key, { x: r.left, y: r.bottom + 4, top: r.top - 4 }); }
+    if (part === 'add') return newChatIn(groupById(id));
+    if (part === 'del') { if (!S.streaming) { dropChats([id]); renderChat(); } return; }
+    if (kind === 'g') { toggleGroup(groupById(id)); renderChatList(); } else openChat(id);
+  };
+  list.addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('[data-key]');
+    if (!row || row.classList.contains('edit')) return;
+    e.preventDefault(); rowMenu(row.dataset.key, { x: e.clientX, y: e.clientY });
+  });
+  list.addEventListener('focusin', (e) => {
+    const main = e.target.closest('[data-key]')?.querySelector('.row-main');
+    if (!main) return;
+    rowKey = main.parentElement.dataset.key;
+    list.querySelectorAll('.row-main').forEach((b) => { b.tabIndex = b === main ? 0 : -1; });
+  });
+  list.addEventListener('input', (e) => { if (S.gEdit) S.gEdit.text = e.target.value; });
+  list.addEventListener('focusout', (e) => {
+    const ed = S.gEdit;
+    if (listBusy || !ed || !e.target.matches('input') || !document.hasFocus()) return;
+    // Щелчок мимо поля: список перерисуем после него, иначе кнопка исчезнет из-под мыши.
+    if (pressed) addEventListener('pointerup', () => setTimeout(() => endEdit(ed, true)), { once: true }); else endEdit(ed, true);
+  });
+  list.addEventListener('keydown', (e) => {
+    const row = e.target.closest('[data-key]');
+    if (!row) return;
+    const key = row.dataset.key, [kind, id] = key.split(':');
+    if (e.target.matches('input')) {
+      if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return;
+      const ed = S.gEdit; e.preventDefault(); endEdit(ed, e.key === 'Enter'); return focusRow('g:' + ed.id);
+    }
+    const rows = [...list.querySelectorAll('.row-main')], i = rows.indexOf(row.querySelector('.row-main')), g = kind === 'g' && groupById(id);
+    const go = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: rows.length - 1 }[e.key];
+    if (go !== undefined) rows[Math.max(0, Math.min(go, rows.length - 1))].focus();
+    else if (e.key === 'F2' && g) editGroup(id);
+    else if (e.key === 'ArrowRight' && g) { toggleGroup(g, false); renderChatList(); }
+    else if (e.key === 'ArrowLeft' && g) { toggleGroup(g, true); renderChatList(); }
+    else if (e.key === 'ArrowLeft' && groupById(S.of[id])) focusRow('g:' + S.of[id]);
+    else return;
+    e.preventDefault();
+  });
+
+  // Перетаскивание — на событиях указателя, а не HTML5 drag: не зависит от WebView2 и не путается с файлами в поле ввода.
+  const stop = () => {
+    if (!drag) return;
+    clearInterval(drag.timer); drag.ghost?.remove(); mark(undefined); document.body.classList.remove('dragging');
+    drag = null;
+  };
+  const mark = (gid) => list.querySelectorAll('.grp').forEach((el) => el.classList.toggle('drop', el.dataset.drop === gid));
+  const over = () => {
+    const el = document.elementFromPoint(drag.x, drag.y)?.closest('#chatList .grp');
+    drag.to = el && el.dataset.drop !== (groupById(S.of[drag.id])?.id || '') ? el.dataset.drop : undefined;
+    mark(drag.to);
+  };
+  list.addEventListener('pointerdown', (e) => {
+    stop();
+    const row = e.target.closest('[data-key^="c:"]');
+    if (e.button || e.pointerType !== 'mouse' || !row || !S.groups.length || e.target.closest('.row-act')) return;
+    drag = { id: row.dataset.key.slice(2), x0: e.clientX, y0: e.clientY };
+  });
+  addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    if (!(e.buttons & 1)) return stop();   // кнопку отпустили за окном
+    drag.x = e.clientX; drag.y = e.clientY;
+    if (!drag.on) {
+      if (Math.hypot(drag.x - drag.x0, drag.y - drag.y0) < 6) return;
+      drag.on = true; list.setPointerCapture(e.pointerId); document.body.classList.add('dragging');
+      drag.ghost = document.createElement('div'); drag.ghost.className = 'drag-ghost';
+      drag.ghost.textContent = S.chats.find((c) => c.id === drag.id)?.title || ''; document.body.append(drag.ghost);
+      drag.timer = setInterval(() => {
+        const r = list.getBoundingClientRect(), d = drag.y < r.top + 24 ? -8 : drag.y > r.bottom - 24 ? 8 : 0;
+        if (d && drag.x < r.right) { list.scrollTop += d; over(); }
+      }, 30);
+    }
+    drag.ghost.style.transform = `translate(${drag.x + 12}px, ${drag.y + 8}px)`;
+    over();
+  });
+  addEventListener('pointerup', () => {
+    if (!drag?.on) { drag = null; return; }
+    const { id, to } = drag;
+    setTimeout(stop);   // после click: он не должен открыть чат
+    if (to !== undefined && S.chats.some((c) => c.id === id)) { setGroup(id, to); renderChatList(); }
+  });
+  addEventListener('pointercancel', stop); addEventListener('blur', stop);
+  addEventListener('keydown', (e) => { if (e.key === 'Escape' && drag?.on) { e.stopPropagation(); stop(); } }, true);
+}
+
 function renderMessages() {
   const c = curChat(), box = $('#messages');
   if (!c.messages.length) {
@@ -1243,6 +1484,7 @@ $('#compTools').onclick = (e) => {
 $('#docInput').accept = TEXT_EXTS.map((x) => '.' + x).join(',');
 $('#docInput').onchange = (e) => { addFiles([...e.target.files]); e.target.value = ''; };
 $('#newChatBtn').onclick = () => { if (!S.streaming) { newChat(); renderChat(); } };
+bindChatList();
 document.addEventListener('click', (e) => { const b = e.target.closest('[data-helper]'); if (b) toggleHelper(b.dataset.helper); });
 $('#messages').addEventListener('click', (e) => {
   const src = e.target.closest('[data-src]'); if (src) { openSource(src.dataset.src); return; }

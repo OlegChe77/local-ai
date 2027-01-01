@@ -146,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(engine.current_job())
         if path == "/api/chats":
             return self._json(chats.load())
+        if path == "/api/chats/groups":
+            return self._json(chats.load_groups())
         if path == "/api/docs":
             try:
                 return self._json(docs.status("check" in query))
@@ -237,9 +239,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/help", "/api/contacts"):
             webbrowser.open(DONATE_URL if self.path == "/api/help" else CONTACT_URL)
             return self._json({"ok": True})
-        if self.path in ("/api/chats/save", "/api/chats/delete"):
+        if self.path in ("/api/chats/save", "/api/chats/delete", "/api/chats/groups"):
             try:
-                chats.save(data) if self.path.endswith("save") else chats.delete(data.get("id"))
+                if self.path.endswith("groups"):
+                    chats.save_groups(data)
+                else:
+                    chats.save(data) if self.path.endswith("save") else chats.delete(data.get("id"))
             except (OSError, ValueError) as e:
                 return self._json({"ok": False, "error": str(e)}, 500 if isinstance(e, OSError) else 400)
             return self._json({"ok": True})
